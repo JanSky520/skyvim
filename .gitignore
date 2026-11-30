@@ -1,0 +1,27 @@
+cat > .gitignore <<'EOF'
+# 自动下载的 Tree-sitter 语言解析器
+/grammars/
+
+# 编译目录及可执行文件
+/build/
+/skyvim
+
+# C 语言编译产物
+*.o
+*.d
+*.a
+*.so
+*.dylib
+
+# macOS 调试文件
+*.dSYM/
+
+# macOS 系统文件
+.DS_Store
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+
+EOF
