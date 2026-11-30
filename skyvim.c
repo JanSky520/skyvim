@@ -1,4 +1,10 @@
-#define _GNU_SOURCE    // 启用 GNU/POSIX 扩展接口声明
+#if defined(__APPLE__)    // macOS 使用 Darwin 扩展接口
+#define _DARWIN_C_SOURCE    // 声明 POSIX 和 Darwin 的扩展函数
+#elif defined(__linux__)    // Linux 使用 GNU 扩展接口
+#define _GNU_SOURCE    // 声明 GNU/POSIX 扩展函数
+#else    // 其他 POSIX 平台使用标准接口
+#define _POSIX_C_SOURCE 200809L    // 启用 POSIX.1-2008 接口
+#endif    // 结束平台宏选择
 
 #include <stdio.h>    // 标准输入输出、文件流及格式化函数
 #include <stdlib.h>    // 内存分配、程序退出及通用函数
@@ -16,25 +22,37 @@
 #include <sys/stat.h>    // 文件类型、权限与属性接口
 #include <locale.h>    // 字符分类和 locale 环境设置
 #include <wchar.h>    // 宽字符及 wcwidth 显示宽度接口
+#include <signal.h>    // 安全接收终止信号
 #include <poll.h>    // 等待终端输入，避免空闲时反复读取和重绘
 #include <tree_sitter/api.h>    // Tree-sitter 解析器、语法树及 Query 的 C 接口
 #if defined(__APPLE__)    // macOS 使用系统原生电源管理接口
 #include <CoreFoundation/CoreFoundation.h>    // Core Foundation 字典、数组及数值接口
 #include <IOKit/ps/IOPowerSources.h>    // 获取系统电源及电池状态
 #include <IOKit/ps/IOPSKeys.h>    // 电池容量及类型对应的字典键
+#include <copyfile.h>    // 复制 macOS 扩展属性及 ACL
+#include <IOKit/IOKitLib.h>    // 读取 AppleSmartBattery 的电压与电流
 #elif defined(__linux__)    // Linux 使用 sysfs 电源设备信息
+#include <sys/xattr.h>    // Linux 扩展属性及 ACL 数据接口
 #include <glob.h>    // 查找系统提供的电池设备目录
 #endif    // 结束平台相关头文件
 
 extern const TSLanguage *tree_sitter_c(void);    // 声明由 C 语言 grammar 提供的语法对象入口
 
-#define VERSION "version: 0.0.1"    // 定义当前编辑器版本字符串
 #define TAB_STOP 4    // 设置制表位间距为四个显示列
 #define MOUSE_SCROLL_LINES 1    // 每个滚轮报告移动一行，减小视觉跳跃
 #define FRAME_INTERVAL_MS 16    // 两次绘制之间至少间隔 16 毫秒，约 60 FPS
 #define INPUT_BATCH_MAX 256    // 每轮最多处理的输入事件数，防止输入持续到达时饿死绘制
 #define INPUT_IDLE_MS 100    // 空闲时等待输入并定期检查窗口、时间和消息过期
-#define BATTERY_INTERVAL_MS 30000    // 电池状态每隔 30 秒读取一次，避免高频查询系统
+#define BATTERY_INTERVAL_MS 1000    // 电量与电池功率每隔一秒采样一次
+#ifndef NERD_BATTERY_ICONS    // 允许通过编译参数关闭 Nerd Fonts 图标
+#define NERD_BATTERY_ICONS 1    // 默认使用 Nerd Fonts 3.x 电池图标
+#endif    // 结束图标开关定义
+#ifndef NERD_BATTERY_ICON_WIDTH    // 允许非 Mono 字体手动指定电池图标列宽
+#define NERD_BATTERY_ICON_WIDTH 1    // 默认 Nerd Font Mono 占一列
+#endif    // 结束图标宽度配置
+#if NERD_BATTERY_ICON_WIDTH != 1 && NERD_BATTERY_ICON_WIDTH != 2    // 仅支持合法的一列或两列宽度
+#error "NERD_BATTERY_ICON_WIDTH must be 1 or 2"    // 无效宽度在编译阶段报错
+#endif    // 结束宽度检查
 #define ESC_TIMEOUT_MS 100    // 等待 ESC 后续字节的最长时间（毫秒）
 #define SYNTAX_MAX_BYTES (4u * 1024u * 1024u)    // 全量解析最多处理 4 MiB 文本，避免大文件频繁解析
 #define CTRL_KEY(k) ((k) & 0x1f)    // 将字母转换成对应的 Ctrl 控制码
@@ -75,7 +93,9 @@ enum editorKey {    // 定义终端特殊键的内部编号
     PAGE_DOWN,    // 向下翻页键编号
     MOUSE_CLICK,  // 鼠标左键按下
     MOUSE_UP,     // 鼠标滚轮向上
-    MOUSE_DOWN    // 鼠标滚轮向下
+    MOUSE_DOWN,    // 鼠标滚轮向下
+    PASTE_BEGIN,    // 括号粘贴开始事件
+    PASTE_END    // 括号粘贴结束事件
 };    // 结束特殊键枚举
 
 // Vim 风格的编辑模式
@@ -116,9 +136,9 @@ enum editorEncoding {    // 定义编辑器可以验证的三种字节状态
 };    // 结束编码分类枚举
 
 typedef struct erow {    // 定义一行文本的数据结构
+    size_t capacity;    // 原始文本的已分配字节数
+    size_t renderCapacity;    // 渲染缓冲区的已分配字节数
     int size;        // 原始 UTF-8 字节数，不包括 \0
-    int rsize;       // 渲染后的终端显示列数
-    int rlen;        // 渲染字符串的 UTF-8 字节数
     char *chars;     // 指向该行原始字符数据的指针
     char *render;    // 渲染后的字符串
     unsigned char *hl;    // 每个原始 UTF-8 字节的高亮类型，NULL 表示普通文本
@@ -148,6 +168,12 @@ typedef struct editorConfig {    // 定义整个编辑器的运行状态
     int dirty;                      // 文件修改标记：0 表示未修改，1 表示已修改
     int eol;                        // 新插入的换行符类型（默认 LF）
     char *filename;                 // 文件名字（新文件使用解析后的绝对路径）
+    struct stat fileSnapshot;    // 打开或上次保存后的文件身份及修改时间
+    int snapshotValid;    // 是否有可比较的文件快照
+    int detachedView;    // 滚轮浏览时允许视图与编辑光标分离
+    TSTree *syntaxTree;    // 缓存上次成功解析的语法树
+    char *syntaxSource;    // 缓存上次解析使用的原始字节
+    size_t syntaxLength;    // 缓存源码的长度
     int newfile;                    // 新文件标记：1 表示尚未创建到磁盘
     TSParser *parser;               // C 语言 Tree-sitter 解析器
     TSQuery *query;                  // 编译后的 C 语言高亮查询规则
@@ -158,6 +184,9 @@ typedef struct editorConfig {    // 定义整个编辑器的运行状态
     int encodingCounts[ENCODING_COUNT];    // 各类编码行数，避免每次刷新扫描整个文件
     char clockText[16];             // 缓存本地时间 HH:MM:SS
     char batteryText[16];           // 缓存电池百分比或不可用标记
+    const char *batteryIcon;        // 指向当前电量对应的静态 Nerd Fonts 图标
+    int powerDirection;             // 1 充电、-1 放电、0 静止或方向未知
+    char powerText[24];             // 缓存不带正负号的电池功率大小，不可用时显示 --
 } editorConfig;    // 结束编辑器状态结构体
 
 typedef struct abuf {    // 定义用于合并终端输出的缓冲区
@@ -174,35 +203,44 @@ static int screenChanged = 1;    // 窗口尺寸变化后必须清理旧布局�
 static unsigned char inputBuffer[4096];    // 一次读取多个终端字节，减少系统调用次数
 static size_t inputPos = 0;    // 当前输入缓冲区中下一个待读取字节的位置
 static size_t inputLen = 0;    // 当前输入缓冲区中实际有效的字节数
+static int pasteActive = 0;    // 终端是否正在传输括号粘贴数据
+static int pasteCR = 0;    // 用于将粘贴中的 CRLF 合并为一个换行
+static volatile sig_atomic_t stopSignal = 0;    // 信号处理函数只写入这个安全标记
+static size_t rowCapacity = 0;    // 行数组容量，避免每插入一行就扩容
+static int64_t nextBattery = 0;    // 下次电池采样的单调时钟期限，供事件循环与状态更新共同使用
 
 // 文件保存需要在文件操作模块中调用消息显示函数
 static void editorSetStatusMessage(const char *fmt, ...);    // 提前声明可变参数消息函数，供保存模块调用
 
 // 终端 ----------------------------------------------------------------------
 
+// 将指定长度的数据完整写入文件描述符，处理短写和系统调用中断
+static int writeFull(int fd, const char *buf, size_t len) {    // 将一段原始字节完整写入指定文件描述符
+    while (len > 0) {    // 只要还有未写入数据就循环
+        size_t count = len > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len;    // 限制单次写入长度在 ssize_t 可表示范围
+        ssize_t n = write(fd, buf, count);    // 尝试写入剩余数据
+        if (n < 0 && errno == EINTR) continue;    // 信号中断时重试当前写入
+        if (n <= 0) {    // 处理写入错误或无进展情况
+            if (n == 0) errno = EIO;    // 零字节写入转换为 I/O 错误
+            return -1;    // 向调用方返回失败状态
+        }    // 结束当前代码块
+        buf += n;    // 将数据指针前进已写入的字节数
+        len -= (size_t)n;    // 扣除已写入的字节数
+    }    // 结束当前代码块
+    return 0;    // 全部写入后返回成功
+}    // 结束当前函数
+
 // 恢复 Raw Mode 前的终端设置
 static void disableRawMode(void) {    // 退出时恢复终端属性及原来的 Shell 屏幕
     if (screenActive) {    // 只有进入过备用屏幕才发送对应的退出序列
         screenActive = 0;    // 清除标记，避免退出回调再次执行清理
-        const char seq[] = "\x1b[?2026l\x1b[r\x1b[?1000l\x1b[?1006l\x1b[m\x1b[?1049l\x1b[0 q\x1b[?25h";    // 关闭鼠标报告、还原主屏幕及默认光标
-        size_t off = 0;    // 记录已经写出的恢复序列长度
-        while (off < sizeof(seq) - 1) {    // 尽可能完整发送终端恢复序列，不写入结尾 NUL
-            ssize_t n = write(STDOUT_FILENO, seq + off, sizeof(seq) - 1 - off);    // 写入剩余序列
-            if (n < 0 && errno == EINTR) continue;    // 信号中断时重试
-            if (n <= 0) break;    // 终端不可写时停止，仍继续恢复 termios
-            off += (size_t)n;    // 累加成功写入的长度
-        }    // 结束恢复序列发送
+        const char seq[] = "\x1b[?2026l\x1b[r\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[m\x1b[?1049l\x1b[0 q\x1b[?25h";    // 关闭鼠标报告、还原主屏幕及默认光标
+        (void)writeFull(STDOUT_FILENO, seq, sizeof(seq) - 1);    // 尽量恢复终端，输出失败也继续清理
     }    // 结束备用屏幕清理
     if (kittyColorsActive) {    // 仅对使用过 Kitty 颜色栈的终端恢复原始配色
         kittyColorsActive = 0;    // 清除标记，避免重复弹栈
         const char seq[] = "\x1b]30101\x1b\\";    // Kitty OSC 30101：弹出进入编辑器前的颜色
-        size_t off = 0;    // 记录恢复序列已经写出的字节数
-        while (off < sizeof(seq) - 1) {    // 尽量完整恢复终端颜色
-            ssize_t n = write(STDOUT_FILENO, seq + off, sizeof(seq) - 1 - off);    // 发送剩余恢复字节
-            if (n < 0 && errno == EINTR) continue;    // 系统调用被信号中断时重试
-            if (n <= 0) break;    // 终端断开时不阻止 termios 恢复
-            off += (size_t)n;    // 记录已发送的字节数
-        }    // 结束颜色恢复循环
+        (void)writeFull(STDOUT_FILENO, seq, sizeof(seq) - 1);    // 尽量恢复终端，输出失败也继续清理
     }    // 结束 Kitty 配色恢复
     if (rawActive) {    // 仅在 Raw Mode 已经开启时恢复原始属性
         rawActive = 0;    // 清除 Raw Mode 标记
@@ -212,7 +250,7 @@ static void disableRawMode(void) {    // 退出时恢复终端属性及原来的
 }    // 结束当前函数
 
 // 错误处理
-static void die(const char *str) {    // 处理无法继续运行的系统错误
+static _Noreturn void die(const char *str) {    // 处理无法继续运行的系统错误
     int saved_errno = errno;    // 保存原始错误码，防止终端恢复覆盖它
     disableRawMode();    // 先退出备用屏幕，使错误信息显示在正常 Shell 屏幕上
     errno = saved_errno;    // 恢复最初的系统错误码
@@ -235,19 +273,24 @@ static void *xrealloc(void *ptr, size_t size) {    // 重新调整已有内存�
 
 // 处理 write 短写和中断
 static void writeAll(const char *buf, size_t len) {    // 将输出缓冲区完整写入终端
-    while (len > 0) {    // 只要还有未写入字节就继续
-        ssize_t n = write(STDOUT_FILENO, buf, len);    // 调用系统接口写入剩余内容
-        if (n < 0 && errno == EINTR) continue;    // 被信号中断则重试
-        if (n <= 0) {    // 处理错误或没有写入任何字节的情况
-            if (n == 0) errno = EIO;    // 零字节写入视为 I/O 错误
-            die("终端写入失败");    // 报告终端写入失败
-        }    // 结束当前代码块
-        buf += n;    // 将指针移到下一段尚未写入的数据
-        len -= (size_t)n;    // 扣除已经成功写入的字节数
-    }    // 结束当前代码块
+    if (writeFull(STDOUT_FILENO, buf, len) < 0) die("终端写入失败");    // 普通绘制失败时报告错误并安全退出
 }    // 结束当前函数
 
 // 开启 raw 模式
+// 接收可捕获的终止信号，由主循环负责正常清理终端
+static void editorStopSignal(int signo) {    // 信号上下文中不调用 malloc、stdio 或终端接口
+    stopSignal = signo;    // 记录终止原因
+}    // 结束信号处理函数
+
+static void editorInstallSignals(void) {    // 在修改终端属性前注册处理函数
+    struct sigaction sa = {0};    // 清零信号配置，不启用 SA_RESTART
+    sa.sa_handler = editorStopSignal;    // 设置安全的处理函数
+    sigemptyset(&sa.sa_mask);    // 初始化信号屏蔽集合
+    if (sigaction(SIGTERM, &sa, NULL) < 0 || sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGHUP, &sa, NULL) < 0) die("sigaction");    // 注册常见终止信号
+    sa.sa_handler = SIG_IGN;    // 输出管道断开时由 write 返回错误，避免直接退出
+    if (sigaction(SIGPIPE, &sa, NULL) < 0) die("sigaction SIGPIPE");    // 安装 SIGPIPE 策略
+}    // 结束信号注册
+
 static void enableRawMode(void) {    // 将终端切换到适合编辑器的原始输入模式
     if (tcgetattr(STDIN_FILENO, &E.orig_termios) == -1) die("无法读取终端设置");    // 读取并备份终端原始属性
 
@@ -275,7 +318,7 @@ static void enableRawMode(void) {    // 将终端切换到适合编辑器的原�
         const char colors[] = "\x1b]10;#cdd6f4\x1b\\\x1b]11;#1e1e2e\x1b\\\x1b]12;#f5e0dc\x1b\\";    // 设置 Text、Base 和 Rosewater 光标色
         writeAll(colors, sizeof(colors) - 1);    // 让 Kitty 默认背景、边缘和光标也使用 Mocha
     }    // 其他终端仅使用局部 SGR 真彩色，不修改全局配色
-    const char seq[] = "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2 q" MOCHA_EDITOR_STYLE "\x1b[2J\x1b[H";    // 启用备用屏幕、鼠标按键和 SGR 坐标报告及普通模式的静态方块光标
+    const char seq[] = "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[2 q" MOCHA_EDITOR_STYLE "\x1b[2J\x1b[H";    // 启用备用屏幕、鼠标按键和 SGR 坐标报告及普通模式的静态方块光标
     writeAll(seq, sizeof(seq) - 1);    // 完整发送初始化序列，不输出字符串结尾的 NUL
 }    // 结束当前函数
 
@@ -288,6 +331,7 @@ static int64_t editorNowMs(void) {    // 用于限制刷新频率及判断 ESC �
 
 // 读取一个字节，无输入立即返回 -1，保留已经批量读入的其他字节
 static int editorReadByte(void) {    // 从终端输入缓冲区获取下一个原始字节
+    if (stopSignal) return -1;    // 终止请求到达时不再读取新输入
     if (inputPos == inputLen) {    // 只有缓存全部消费后才再次调用 read
         ssize_t n;    // 保存系统调用实际读取的字节数
         do {    // 在系统调用被中断时重试
@@ -336,6 +380,25 @@ static int editorReadTerminalKey(void) {    // 使用跨读取调用的状态解
     static char seq[64];    // 缓存功能键参数，足够保存常见鼠标坐标报告
     static size_t len = 0;    // 记录已缓存的参数字节数
     static int overflow = 0;    // 标记超长序列，丢弃到终止字节为止
+    static int pasteRead = 0;    // 终端输入解析器内部的粘贴状态
+    static size_t pasteMatch = 0;    // 已匹配的粘贴结束序列长度
+    static const char endPaste[] = "\x1b[201~";    // 括号粘贴的固定结束标记
+    if (pasteRead) {    // 粘贴数据不解析为普通键盘或鼠标命令
+        for (;;) {    // 持续读取直到得到普通字节或结束事件
+            int byte = editorReadByte();    // 获取下一个粘贴字节
+            if (byte < 0) return -1;    // 分段到达时保留匹配状态
+            if (byte == (unsigned char)endPaste[pasteMatch]) {    // 检查结束标记
+                if (++pasteMatch == sizeof(endPaste) - 1) {    // 完整匹配后退出粘贴状态
+                    pasteMatch = 0; pasteRead = 0;    // 重置解析状态
+                    return PASTE_END;    // 通知编辑层粘贴结束
+                }    // 结束完整标记判断
+                continue;    // 不将控制序列写入文件
+            }    // 结束标记匹配
+            pasteMatch = 0;    // 丢弃不完整的 ESC 控制序列前缀
+            if (byte == 27) { pasteMatch = 1; continue; }    // 开始匹配新的结束标记
+            return byte;    // 其他字节按原始粘贴内容处理
+        }    // 结束粘贴字节读取
+    }    // 结束粘贴解析分支
     if (state == 0) {    // 尚未开始读取功能键序列
         int c = pending >= 0 ? pending : editorReadByte();    // 优先处理缓存字节
         pending = -1;    // 清除已取出的缓存
@@ -384,6 +447,10 @@ static int editorReadTerminalKey(void) {    // 使用跨读取调用的状态解
                 case 'D': return ARROW_LEFT;    // 左方向键
             }    // 结束方向键分支
         }    // 结束无参数功能键处理
+        if (kind == 1 && len == 3 && c == '~' && memcmp(seq, "200", 3) == 0) {    // 识别括号粘贴开始标记
+            pasteRead = 1; pasteMatch = 0;    // 接下来按原始文本读取
+            return PASTE_BEGIN;    // 通知编辑层开始粘贴
+        }    // 结束粘贴开始判断
         if (kind == 1 && len == 1 && c == '~') {    // 识别原先支持的数字参数功能键
             switch (seq[0]) {    // 根据数字参数选择按键
                 case '3': return DEL_KEY;    // 向前删除键
@@ -566,6 +633,22 @@ static int editorRowBoundary(erow *row, int cx) {    // 将可能落入新组合
 }    // 结束当前函数
 
 // 更新渲染后的行：原始 UTF-8 不变，Tab 展开，非法字节显示为问号
+// 按几何级数扩展缓冲区，减少连续编辑时的重复内存分配
+static size_t editorGrowCapacity(size_t current, size_t needed) {    // 返回至少能容纳 needed 字节的容量
+    size_t cap = current ? current : 32;    // 新缓冲区从较小容量开始
+    while (cap < needed) {    // 仅在容量不足时扩展
+        if (cap > SIZE_MAX / 2) return needed;    // 避免翻倍时整数溢出
+        cap *= 2;    // 按倍数增加容量
+    }    // 结束扩容计算
+    return cap;    // 返回可用容量
+}    // 结束容量计算
+
+static void editorReserveChars(erow *row, size_t needed) {    // 保证原始行缓冲区足够大
+    if (needed <= row->capacity) return;    // 现有容量足够时直接复用
+    row->capacity = editorGrowCapacity(row->capacity, needed);    // 计算新容量
+    row->chars = xrealloc(row->chars, row->capacity);    // 扩展原始文本内存
+}    // 结束原始行扩容
+
 static void editorUpdateRow(erow *row) {    // 更新渲染后的行：原始 UTF-8 不变，Tab 展开，非法字节显示为问号
     if (row->size > (INT_MAX - 1) / TAB_STOP) { // 为最坏的 Tab 展开情况预留空间
         errno = EOVERFLOW;                   // 标记渲染长度超出 int 可表示范围
@@ -574,8 +657,11 @@ static void editorUpdateRow(erow *row) {    // 更新渲染后的行：原始 UT
     E.syntaxDirty = 1;                      // 原始文本改变后，下一帧重新计算语法高亮
     E.encodingCounts[row->encoding]--;       // 移除本行之前的编码分类统计
     row->encoding = ENCODING_ASCII;          // 重新从纯 ASCII 状态开始检测
-    free(row->render);                      // 释放上一次生成的渲染文本
-    row->render = xmalloc((size_t)row->size * TAB_STOP + 1); // 分配足够的渲染缓冲区
+    size_t needed = (size_t)row->size * TAB_STOP + 1;    // 预留最坏情况下的 Tab 展开空间
+    if (needed > row->renderCapacity) {    // 渲染缓冲区不足才分配
+        row->renderCapacity = editorGrowCapacity(row->renderCapacity, needed);    // 计算扩展容量
+        row->render = xrealloc(row->render, row->renderCapacity);    // 复用原有渲染内存
+    }    // 结束渲染缓冲区扩容
     int idx = 0, rx = 0;                    // 分别记录渲染字节偏移和显示列数
     for (int j = 0; j < row->size;) {        // 按完整编辑单元遍历原始文本
         int width, cp;                      // 保存当前单元的显示宽度和码点
@@ -596,8 +682,6 @@ static void editorUpdateRow(erow *row) {    // 更新渲染后的行：原始 UT
         rx += width;                        // 累计显示列数
     }    // 结束当前代码块
     row->render[idx] = '\0';               // 添加字符串结束符
-    row->rlen = idx;                         // 保存渲染字节数
-    row->rsize = rx;                         // 保存渲染显示列数
     E.encodingCounts[row->encoding]++;       // 记录重新检测后的本行编码类型
 }    // 结束当前函数
 
@@ -609,18 +693,23 @@ static void editorInsertRow(int at, const char *s, size_t len) {    // 在指定
         errno = EOVERFLOW;    // 记录大小溢出错误
         die("文件过大");    // 停止无法安全分配的大文件处理
     }    // 结束当前代码块
-    E.row = xrealloc(E.row, sizeof(erow) * ((size_t)E.numrows + 1));    // 扩展全局行数组以容纳新行
+    size_t required = (size_t)E.numrows + 1;    // 计算插入后需要的行数
+    if (required > rowCapacity) {    // 容量不足时才扩大行数组
+        rowCapacity = editorGrowCapacity(rowCapacity, required);    // 计算几何增长后的行数
+        if (rowCapacity > SIZE_MAX / sizeof(erow)) rowCapacity = required;    // 防止乘法溢出
+        E.row = xrealloc(E.row, sizeof(erow) * rowCapacity);    // 分配行数组
+    }    // 结束行数组扩容
     if (at < E.numrows)    // 插入位置后方仍有旧行时
         memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (size_t)(E.numrows - at));    // 将后续行整体向后移动一格
 
     E.row[at].size = (int)len;                 // 设置新行原始文本的字节数
-    E.row[at].chars = xmalloc(len + 1);    // 为新行的内容分配内存
+    E.row[at].capacity = len + 1;    // 记录原始文本实际容量
+    E.row[at].renderCapacity = 0;    // 新行尚无渲染缓冲区
+    E.row[at].chars = xmalloc(len + 1);    // 为新行分配原始文本空间
     memcpy(E.row[at].chars, s, len);      // 复制新行的全部原始字节
     E.row[at].chars[len] = '\0';          // 结尾添加 \0
 
     E.row[at].eol = EOL_NONE;              // 新行默认没有换行符
-    E.row[at].rlen = 0;                   // 初始化渲染字节数
-    E.row[at].rsize = 0;                  // 初始化渲染显示列数为零
     E.row[at].render = NULL;              // 渲染的字符串为空
     E.row[at].hl = NULL;                  // 新行尚未计算语法高亮
     E.row[at].encoding = ENCODING_ASCII;  // 新行先登记为 ASCII，随后由渲染函数重新检测
@@ -630,13 +719,17 @@ static void editorInsertRow(int at, const char *s, size_t len) {    // 在指定
     E.numrows++;    // 增加总行数
 }    // 结束当前函数
 
+static void editorFreeRow(erow *row) {    // 统一释放一行拥有的内存
+    free(row->chars);    // 释放原始 UTF-8 字节
+    free(row->render);    // 释放渲染缓存
+    free(row->hl);    // 释放语法高亮缓存
+}    // 结束行资源清理函数
+
 static void editorDelRow(int at) {    // 删除指定行并释放该行内存
     if (at < 0 || at >= E.numrows) return;    // 忽略无效行号
     E.encodingCounts[E.row[at].encoding]--;    // 删除行时同步减少对应编码的行数
-    free(E.row[at].render);    // 释放该行渲染缓存
-    free(E.row[at].hl);        // 删除行时释放该行语法高亮缓存
-    E.syntaxDirty = 1;       // 删除行会改变其后全部语法节点的位置
-    free(E.row[at].chars);    // 释放该行原始字符缓冲区
+    editorFreeRow(&E.row[at]);    // 释放当前行拥有的全部缓冲区
+    E.syntaxDirty = 1;    // 删除行会改变其后全部语法节点的位置
     if (at < E.numrows - 1)    // 若删除位置后还有其他行
         memmove(&E.row[at], &E.row[at + 1], sizeof(erow) * (size_t)(E.numrows - at - 1));    // 将后续行向前移一格填补空位
     E.numrows--;    // 减少文件总行数
@@ -650,7 +743,7 @@ static void editorRowInsertChar(erow *row, int at, const char *bytes, int n) {  
         errno = EOVERFLOW;                       // 标记整数溢出错误
         die("行过长");                            // 停止不安全的内存分配
     }    // 结束当前代码块
-    row->chars = xrealloc(row->chars, (size_t)row->size + (size_t)n + 1); // 扩展原始行缓冲区
+    editorReserveChars(row, (size_t)row->size + (size_t)n + 1);    // 容量不足时才扩展原始文本
     memmove(row->chars + at + n, row->chars + at, (size_t)(row->size - at + 1)); // 移动后续内容及结束符
     memcpy(row->chars + at, bytes, (size_t)n);   // 一次写入完整 UTF-8 字符
     row->size += n;                             // 增加原始字节数
@@ -662,7 +755,7 @@ static void editorRowAppendString(erow *row, const char *s, size_t len) {    // 
         errno = EOVERFLOW;    // 标记长度溢出
         die("行过长");    // 报告行过长
     }    // 结束当前代码块
-    row->chars = xrealloc(row->chars, (size_t)row->size + len + 1);    // 重新分配足够的行缓冲区
+    editorReserveChars(row, (size_t)row->size + len + 1);    // 复用行缓冲区容量
     memcpy(&row->chars[row->size], s, len);    // 在旧行末尾复制追加的原始字节
     row->size += (int)len;    // 累计追加后的字节长度
     row->chars[row->size] = '\0';    // 补上字符串结束符
@@ -821,13 +914,65 @@ static char *editorNewFilePath(const char *filename) {    // 返回待创建文�
 }    // 结束当前函数
 
 // 打开文件
+// 比较文件身份、长度及纳秒级修改时间，检测其他程序的修改
+static int editorSameFile(const struct stat *a, const struct stat *b) {    // 相同返回 1，不同返回 0
+    if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return 0;    // 文件替换或长度变化
+#if defined(__APPLE__)    // Darwin 的纳秒字段命名
+    return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&    // 比较修改时间
+           a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;    // 比较元数据变化时间
+#else    // Linux/POSIX 的纳秒字段命名
+    return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&    // 比较修改时间
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;    // 比较元数据变化时间
+#endif    // 结束平台选择
+}    // 结束快照比较
+
+// 将旧文件的扩展属性及 ACL 复制到临时文件，失败时停止保存
+static int editorCopyMetadata(int src, int dst) {    // 返回 0 表示成功，-1 表示失败
+#if defined(__APPLE__)    // macOS 使用系统复制接口
+    return fcopyfile(src, dst, NULL, COPYFILE_XATTR | COPYFILE_ACL);    // 仅复制扩展属性与 ACL，不覆盖正文
+#elif defined(__linux__)    // Linux 的 ACL 也通过系统扩展属性保存
+    ssize_t size = flistxattr(src, NULL, 0);    // 查询扩展属性名称列表长度
+    if (size < 0) return errno == ENOTSUP ? 0 : -1;    // 不支持扩展属性的文件系统无需复制
+    if (size == 0) return 0;    // 文件没有扩展属性
+    char *names = malloc((size_t)size);    // 分配名称列表空间
+    if (!names) return -1;    // 内存不足时中止保存
+    ssize_t used = flistxattr(src, names, (size_t)size);    // 读取实际名称列表
+    if (used < 0) { free(names); return -1; }    // 读取失败时释放空间
+    int result = 0;    // 记录复制结果
+    for (ssize_t pos = 0; pos < used;) {    // 逐项复制扩展属性
+        const char *name = names + pos;    // 当前属性名称
+        pos += (ssize_t)strlen(name) + 1;    // 移动到下一个名称
+        ssize_t n = fgetxattr(src, name, NULL, 0);    // 查询属性数据长度
+        if (n < 0) { result = -1; break; }    // 属性读取失败
+        void *value = malloc(n ? (size_t)n : 1);    // 零长度属性也分配有效指针
+        if (!value) { result = -1; break; }    // 内存不足时中止
+        ssize_t actual = fgetxattr(src, name, value, (size_t)n);    // 读取完整属性值
+        if (actual != n) { if (actual >= 0) errno = EAGAIN; result = -1; }    // 属性并发变化时中止
+        else if (fsetxattr(dst, name, value, (size_t)n, 0) < 0) result = -1;    // 将原值写入临时文件
+        int err = errno;    // 保留系统错误码
+        free(value);    // 释放属性值空间
+        errno = err;    // 恢复错误码
+        if (result < 0) break;    // 任一属性复制失败就中止保存
+    }    // 结束属性遍历
+    int err = errno;    // 保存最终错误码
+    free(names);    // 释放名称列表
+    errno = err;    // 恢复最终错误码
+    return result;    // 返回复制结果
+#else    // 其他平台没有实现元数据复制
+    (void)src; (void)dst;    // 避免未使用参数警告
+    errno = ENOTSUP;    // 不静默丢失未知元数据
+    return -1;    // 拒绝不安全的替换
+#endif    // 结束平台实现
+}    // 结束元数据复制函数
+
 static void editorOpen(const char *filename) {    // 从磁盘读取指定文件并建立行数组
     free(E.filename);    // 释放旧文件名的内存
     E.filename = strdup(filename);    // 复制新的文件名字符串
     if (!E.filename) die("strdup");    // 检查文件名内存是否分配成功
 
-    FILE *fp = fopen(filename, "r");    // 以只读方式打开文件
-    if (!fp) {    // 检查文件是否打开成功
+    int inputfd = open(filename, O_RDONLY | O_NONBLOCK);    // 非阻塞打开，避免 FIFO 等特殊文件卡住
+    FILE *fp = NULL;    // 文件类型检查通过后建立文件流    // 以只读方式打开文件
+    if (inputfd < 0) {    // 检查文件是否打开成功
         if (errno != ENOENT) die("打开失败");    // 权限不足等错误不能当成新文件处理
         char *path = editorNewFilePath(filename);    // 解析并检查尚不存在的新文件路径
         if (!path) die("无法新建文件");    // 父目录不存在或目标无效时报告真实错误
@@ -836,6 +981,11 @@ static void editorOpen(const char *filename) {    // 从磁盘读取指定文件
         E.newfile = 1;    // 标记当前缓冲区尚未创建到磁盘
         return;    // 进入空白编辑缓冲区，不立即创建文件
     }    // 结束打开失败处理
+    if (fstat(inputfd, &E.fileSnapshot) < 0) { close(inputfd); die("读取文件属性失败"); }    // 记录实际打开文件的快照
+    if (!S_ISREG(E.fileSnapshot.st_mode)) { close(inputfd); errno = ENOTSUP; die("仅支持普通文件"); }    // 拒绝目录、FIFO 和设备文件
+    E.snapshotValid = 1;    // 已建立文件快照
+    fp = fdopen(inputfd, "r");    // 将文件描述符交给标准文件流
+    if (!fp) { close(inputfd); die("fdopen"); }    // 创建文件流失败时关闭描述符
     E.newfile = 0;    // 已成功打开磁盘上的现有文件
 
     char *line = NULL;    // 初始化 getline 使用的动态行缓冲区
@@ -864,24 +1014,10 @@ static void editorOpen(const char *filename) {    // 从磁盘读取指定文件
     }    // 结束当前代码块
 
     if (ferror(fp) || !feof(fp)) die("读取文件失败");    // 检查是否发生读取错误而非正常 EOF
+    struct stat readEnd;    // 检查读取期间文件是否发生改变
+    if (fstat(fileno(fp), &readEnd) < 0 || !editorSameFile(&E.fileSnapshot, &readEnd)) { errno = EAGAIN; die("文件在读取期间发生变化"); }    // 避免使用不一致的缓冲区
     free(line);    // 释放 getline 动态分配的缓冲区
     if (fclose(fp) == EOF) die("关闭文件失败");    // 关闭输入文件并检查错误
-}    // 结束当前函数
-
-// 将指定长度的数据完整写入文件，处理短写和系统调用中断
-static int editorWriteFile(int fd, const char *buf, size_t len) {    // 将一段原始字节完整写入指定文件描述符
-    while (len > 0) {    // 只要还有未写入数据就循环
-        size_t count = len > (size_t)SSIZE_MAX ? (size_t)SSIZE_MAX : len;    // 限制单次写入长度在 ssize_t 可表示范围
-        ssize_t n = write(fd, buf, count);    // 尝试写入剩余数据
-        if (n < 0 && errno == EINTR) continue;    // 信号中断时重试当前写入
-        if (n <= 0) {    // 处理写入错误或无进展情况
-            if (n == 0) errno = EIO;    // 零字节写入转换为 I/O 错误
-            return -1;    // 向保存函数返回失败状态
-        }    // 结束当前代码块
-        buf += n;    // 将数据指针前进已写入的字节数
-        len -= (size_t)n;    // 扣除已写入的字节数
-    }    // 结束当前代码块
-    return 0;    // 全部写入后返回成功
 }    // 结束当前函数
 
 // 保存文件
@@ -899,7 +1035,8 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
         return;    // 保留原缓冲区并结束保存
     }    // 结束当前代码块
 
-    struct stat st;    // 声明用于记录原文件属性的结构体
+    struct stat st = {0};    // 初始化原文件属性结构体，实际数据由 stat 填充
+    int srcfd = -1;    // 保留原文件描述符用于元数据复制与冲突检查
     int fd = -1;    // 初始化文件描述符为无效值
     int saved_errno;    // 保存失败时的系统错误码
     size_t len = 0;                   // 记录实际写入的字节数
@@ -907,7 +1044,8 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
     int created = 0;                  // 是否已成功创建临时文件
 
     if (!E.newfile) {    // 只有现有文件才需要检查原文件属性和写入权限
-        if (stat(path, &st) == -1) goto failed;    // 读取原文件属性，失败时进入统一清理分支
+        if (stat(path, &st) == -1) goto failed;    // 查询磁盘文件当前状态
+        if (!E.snapshotValid || !editorSameFile(&E.fileSnapshot, &st)) { errno = EAGAIN; goto failed; }    // 拒绝覆盖外部修改    // 读取原文件属性，失败时进入统一清理分支
         // 仅保存普通文件，避免破坏设备文件或硬链接之间的关系
         if (!S_ISREG(st.st_mode) || st.st_nlink > 1) {    // 检查目标是否为普通文件并且没有多个硬链接
             errno = ENOTSUP;    // 标记当前文件类型不支持安全替换
@@ -925,6 +1063,12 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
     }    // 结束现有文件检查
 
     // 在目标文件所在目录创建临时文件，以便安全地发布或替换文件
+    if (!E.newfile) {    // 已有文件需要复制元数据
+        srcfd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);    // 保留真实普通文件描述符
+        if (srcfd < 0) goto failed;    // 无法读取原文件时不替换
+        struct stat opened;    // 检查打开的文件是否还是快照中的对象
+        if (fstat(srcfd, &opened) < 0 || !editorSameFile(&st, &opened)) { errno = EAGAIN; goto failed; }    // 防止检查和打开之间发生替换
+    }    // 结束原文件打开
     const char *suffix = ".skyvim-XXXXXX";    // 定义 mkstemp 所需的临时文件名模板
     size_t dirlen = (size_t)(strrchr(path, '/') - path) + 1;    // 计算原文件所在目录路径长度（包括斜杠）
     tmp = malloc(dirlen + strlen(suffix) + 1);    // 分配目录与临时文件名所需内存
@@ -939,15 +1083,15 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
     // 逐行写入原始字符 chars，而不是展开 Tab 后的 render
     for (int j = 0; j < E.numrows; j++) {    // 遍历所有需要写入的真实行
         erow *row = &E.row[j];    // 获取当前行的结构体指针
-        if (editorWriteFile(fd, row->chars, (size_t)row->size) == -1) goto failed;    // 将原始字节完整写入临时文件
+        if (writeFull(fd, row->chars, (size_t)row->size) == -1) goto failed;    // 将原始字节完整写入临时文件
         len += (size_t)row->size;    // 累加已经写入的原始字节数
 
         // 按原始换行符类型写入，末尾没有换行符时不额外添加
         if (row->eol == EOL_LF) {    // 检查该行是否使用 LF
-            if (editorWriteFile(fd, "\n", 1) == -1) goto failed;    // 写入一个 LF 字节并检查错误
+            if (writeFull(fd, "\n", 1) == -1) goto failed;    // 写入一个 LF 字节并检查错误
             len++;    // 累计一个换行字节
         } else if (row->eol == EOL_CRLF) {    // 检查该行是否使用 CRLF
-            if (editorWriteFile(fd, "\r\n", 2) == -1) goto failed;    // 写入两个 CRLF 字节并检查错误
+            if (writeFull(fd, "\r\n", 2) == -1) goto failed;    // 写入两个 CRLF 字节并检查错误
             len += 2;    // 累计两个换行字节
         }    // 结束当前代码块
     }    // 结束当前代码块
@@ -962,7 +1106,8 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
         if (fstat(fd, &tmpst) == -1) goto failed;    // 读取临时文件属性并检查结果
         if ((tmpst.st_uid != st.st_uid || tmpst.st_gid != st.st_gid) &&    // 检查临时文件所有者或所属组是否不同
             fchown(fd, st.st_uid, st.st_gid) == -1) goto failed;    // 必要时恢复原文件所有者和组，失败则放弃保存
-        if (fchmod(fd, st.st_mode & 07777) == -1) goto failed;    // 恢复原文件的权限位及特殊权限位
+        if (fchmod(fd, st.st_mode & 07777) == -1) goto failed;    // 保留原权限位
+        if (editorCopyMetadata(srcfd, fd) < 0) goto failed;    // 保留扩展属性和 ACL，失败则保留原文件    // 恢复原文件的权限位及特殊权限位
     }    // 结束文件权限处理
 
     // 确保数据写入成功后再替换原文件，防止写入失败时丢失原文件
@@ -977,15 +1122,27 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
         if (link(tmp, path) == -1) goto failed;    // 原子创建目标目录项，目标存在时返回 EEXIST
         if (unlink(tmp) == -1) cleanup_error = errno;    // 删除临时名称，保留新建的目标文件
     } else {    // 已有文件继续使用原来的安全替换方式
-        if (rename(tmp, path) == -1) goto failed;    // 用同目录临时文件原子替换原文件
+        struct stat latest;    // 替换前再检查一次原始文件
+        struct stat byname;    // 同时检查用户打开的文件名是否改变指向
+        if (fstat(srcfd, &latest) < 0 || !editorSameFile(&st, &latest) || stat(path, &latest) < 0 || !editorSameFile(&st, &latest) || stat(E.filename, &byname) < 0 || !editorSameFile(&st, &byname)) { errno = EAGAIN; goto failed; }    // 缩小并发修改覆盖的时间窗口
+        if (rename(tmp, path) == -1) goto failed;    // 原子替换磁盘文件    // 用同目录临时文件原子替换原文件
     }    // 结束新建或替换文件操作
 
+    if (srcfd >= 0) close(srcfd);    // 保存成功后关闭旧文件描述符
+    E.snapshotValid = stat(path, &E.fileSnapshot) == 0;    // 更新为刚保存文件的快照
+    tmp[dirlen] = '\0';    // 临时路径前缀就是父目录路径
+    int dirfd = open(tmp, O_RDONLY | O_DIRECTORY);    // 打开父目录
+    if (dirfd < 0) { if (!cleanup_error) cleanup_error = errno; }    // 目录打开失败作为保存后的警告
+    else {    // 文件数据已经保存，尽量同步目录元数据
+        if (fsync(dirfd) < 0 && !cleanup_error) cleanup_error = errno;    // 同步失败时保留警告
+        close(dirfd);    // 关闭父目录描述符
+    }    // 结束目录同步
     free(tmp);    // 释放临时路径字符串
     free(path);    // 释放解析后的真实路径
     int was_new = E.newfile;    // 记录此次保存是否创建了新文件
     E.newfile = 0;    // 文件已成功写入磁盘，后续按现有文件处理
     E.dirty = 0;    // 只有保存成功才清除文件修改标记
-    if (cleanup_error) editorSetStatusMessage(" Saved; temp cleanup failed: %s", strerror(cleanup_error));    // 文件已保存，但报告临时名称清理失败
+    if (cleanup_error) editorSetStatusMessage(" Saved; directory sync/cleanup warning: %s", strerror(cleanup_error));    // 文件已保存，但报告临时名称清理失败
     else if (was_new) editorSetStatusMessage(" New file created: %zu bytes", len);    // 提示新文件创建成功及字节数
     else editorSetStatusMessage(" %zu bytes written to disk", len);    // 提示现有文件保存成功
     return;    // 结束成功保存流程
@@ -993,11 +1150,13 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
 failed:    // 保存失败时统一跳转到此标签
     // 保存失败时清理临时文件，保留原文件及编辑器中的修改内容
     saved_errno = errno;    // 先保存失败原因，防止清理过程覆盖 errno
+    if (srcfd >= 0) close(srcfd);    // 失败时关闭原文件描述符
     if (fd != -1) close(fd);    // 如果文件描述符仍有效则关闭
     if (created) unlink(tmp);    // 如果已创建临时文件则删除它
     free(tmp);    // 释放临时文件路径
     free(path);    // 释放原文件真实路径
-    editorSetStatusMessage(" Save failed: %s", strerror(saved_errno));    // 将保存失败的系统原因显示给用户
+    if (saved_errno == EAGAIN) editorSetStatusMessage(" File changed externally; save refused");    // 明确提示文件冲突
+    else editorSetStatusMessage(" Save failed: %s", strerror(saved_errno));    // 显示其他保存错误    // 将保存失败的系统原因显示给用户
 }    // 结束当前函数
 
 // 缓冲区拼接
@@ -1092,8 +1251,49 @@ static void editorSyntaxClear(void) {    // 遍历行数组，释放上次解析
 }    // 结束当前函数
 
 // 程序退出或初始化失败时释放 Tree-sitter 资源
+// 释放增量解析所使用的旧语法树与字节快照
+static void editorSyntaxResetTree(void) {    // 文件超限或解析器退出时调用
+    if (E.syntaxTree) ts_tree_delete(E.syntaxTree);    // 释放旧树
+    E.syntaxTree = NULL;    // 清空树指针
+    free(E.syntaxSource);    // 释放旧文本快照
+    E.syntaxSource = NULL;    // 清空快照指针
+    E.syntaxLength = 0;    // 重置字节数
+}    // 结束解析缓存释放
+
+// 将原始字节位置转换为 Tree-sitter 的零起始行、字节列
+static TSPoint editorSyntaxPoint(const char *source, size_t offset) {    // 注意不是终端显示列
+    TSPoint point = {0, 0};    // 从第一行第一字节开始
+    for (size_t i = 0; i < offset; i++) {    // 遍历到目标字节位置
+        if (source[i] == '\n') { point.row++; point.column = 0; }    // LF 后进入下一行
+        else point.column++;    // 其他字节（包括 CR）计入当前列
+    }    // 结束位置计算
+    return point;    // 返回字节坐标
+}    // 结束位置转换
+
+static void editorSyntaxEdit(const char *source, size_t len) {    // 将同一帧内的修改合并为一个替换区间
+    if (!E.syntaxTree || !E.syntaxSource) return;    // 首次解析没有旧树可复用
+    size_t prefix = 0, suffix = 0;    // 记录新旧文本共同前缀和后缀
+    while (prefix < len && prefix < E.syntaxLength && source[prefix] == E.syntaxSource[prefix]) prefix++;    // 找到首个不同字节
+    if (prefix == len && prefix == E.syntaxLength) return;    // 文本没有实际变化
+    while (suffix < len - prefix && suffix < E.syntaxLength - prefix && source[len - suffix - 1] == E.syntaxSource[E.syntaxLength - suffix - 1]) suffix++;    // 找到共同后缀
+    while (prefix > 0 && ((prefix < len && ((unsigned char)source[prefix] & 0xc0u) == 0x80u) || (prefix < E.syntaxLength && ((unsigned char)E.syntaxSource[prefix] & 0xc0u) == 0x80u))) prefix--;    // 避免起点落入 UTF-8 续字节
+    while (suffix > 0 && ((((unsigned char)source[len - suffix] & 0xc0u) == 0x80u) || (((unsigned char)E.syntaxSource[E.syntaxLength - suffix] & 0xc0u) == 0x80u))) suffix--;    // 避免结束点落入 UTF-8 续字节
+    size_t oldEnd = E.syntaxLength - suffix;    // 原文本替换区间结束位置
+    size_t newEnd = len - suffix;    // 新文本替换区间结束位置
+    TSInputEdit edit = {    // 描述旧树对应的文本变化
+        .start_byte = (uint32_t)prefix,    // 修改起始字节
+        .old_end_byte = (uint32_t)oldEnd,    // 旧文本结束字节
+        .new_end_byte = (uint32_t)newEnd,    // 新文本结束字节
+        .start_point = editorSyntaxPoint(E.syntaxSource, prefix),    // 起始行和字节列
+        .old_end_point = editorSyntaxPoint(E.syntaxSource, oldEnd),    // 旧文本结束坐标
+        .new_end_point = editorSyntaxPoint(source, newEnd)    // 新文本结束坐标
+    };    // 结束编辑描述
+    ts_tree_edit(E.syntaxTree, &edit);    // 更新旧树的位置以供增量解析
+}    // 结束增量编辑准备
+
 static void editorFreeSyntax(void) {    // 统一清理语法高亮模块
-    editorSyntaxClear();    // 首先释放所有行的高亮数组
+    editorSyntaxClear();    // 清除每行高亮缓存
+    editorSyntaxResetTree();    // 清除增量解析状态    // 首先释放所有行的高亮数组
     if (E.query) ts_query_delete(E.query);    // 释放已编译的 Query
     if (E.parser) ts_parser_delete(E.parser);    // 释放语言解析器
     E.query = NULL;    // 清空查询指针
@@ -1148,7 +1348,7 @@ static void editorSyntaxPaint(TSNode node, unsigned char hl) {    // 支持跨�
     }    // 结束跨行范围处理
 }    // 结束当前函数
 
-// 文本发生变化后重新解析全文，并生成逐字节的高亮缓存
+// 文本发生变化后增量解析语法树，并重新生成逐字节的高亮缓存
 static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不因光标移动或空闲刷新而解析
     if (!E.syntaxDirty) return;    // 缓存有效时直接返回
     E.syntaxDirty = 0;    // 普通文本模式也消费修改标记，避免每帧重复绘制
@@ -1161,6 +1361,7 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
         size_t n = (size_t)row->size + eol;    // 计算当前行在原始文件中的字节长度
         if (n > SYNTAX_MAX_BYTES - len) {    // 限制解析尺寸，同时避免整数溢出
             if (!E.syntaxLimited) editorSetStatusMessage(" Tree-sitter paused: file exceeds 4 MiB");    // 只在首次超过限制时提示
+            editorSyntaxResetTree();    // 文件超限时丢弃旧树，避免恢复后复用过期数据
             E.syntaxLimited = 1;    // 记录大文件暂停状态
             return;    // 保留普通文本显示及全部编辑功能
         }    // 结束大小限制检查
@@ -1168,7 +1369,7 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
     }    // 结束长度统计
     if (E.syntaxLimited) editorSetStatusMessage(" Tree-sitter C resumed");    // 文本重新缩小到限制以内时提示恢复
     E.syntaxLimited = 0;    // 清除大文件暂停状态
-    if (len == 0) return;    // 空文件没有需要高亮的字节
+    if (len == 0) { editorSyntaxResetTree(); return; }    // 空文件无需保留旧树    // 空文件没有需要高亮的字节
     char *source = xmalloc(len + 1);    // 申请连续的原始源代码缓冲区
     size_t pos = 0;    // 记录源代码缓冲区的写入位置
     for (int i = 0; i < E.numrows; i++) {    // 将行数组重新组合成实际文件内容
@@ -1179,8 +1380,14 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
         if (row->eol != EOL_NONE) source[pos++] = '\n';    // 保留 LF 或 CRLF 中的 LF 字节
     }    // 结束源代码拼接
     source[pos] = '\0';    // 补充结束符，解析仍然使用明确字节长度
-    TSTree *tree = ts_parser_parse_string(E.parser, NULL, source, (uint32_t)len);    // 本版采用全文解析，不传入未经编辑的旧语法树
-    free(source);    // 解析完成后释放临时源代码缓冲区
+    editorSyntaxEdit(source, len);    // 使用新旧文本差异更新旧树
+    TSTree *tree = ts_parser_parse_string(E.parser, E.syntaxTree, source, (uint32_t)len);    // 复用旧树执行增量解析    // 本版采用全文解析，不传入未经编辑的旧语法树
+    editorSyntaxResetTree();    // 解析完成后释放旧树与旧文本
+    if (tree) {    // 成功解析后保存新的缓存
+        E.syntaxTree = tree;    // 保存最新语法树
+        E.syntaxSource = source;    // 接管原始文本快照的内存
+        E.syntaxLength = len;    // 记录快照字节数
+    } else free(source);    // 解析失败时释放新文本    // 解析完成后释放临时源代码缓冲区
     if (!tree) {    // 无法生成语法树时保持普通文本模式
         editorSetStatusMessage(" Tree-sitter: parse failed");    // 提示解析失败，不影响用户编辑及保存
         return;    // 本次不绘制高亮
@@ -1193,7 +1400,6 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
     }    // 结束缓存初始化
     TSQueryCursor *cursor = ts_query_cursor_new();    // 创建本次解析使用的查询游标
     if (!cursor) {    // 游标创建失败时不能执行查询
-        ts_tree_delete(tree);    // 先释放本次已经建立的语法树
         editorSetStatusMessage(" Tree-sitter: query cursor failed");    // 提示本次高亮无法执行
         return;    // 保留普通文本显示
     }    // 结束游标检查
@@ -1209,20 +1415,26 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
         }    // 结束当前匹配的捕获遍历
     }    // 结束所有 Query 匹配遍历
     ts_query_cursor_delete(cursor);    // 先释放引用语法树的查询游标
-    ts_tree_delete(tree);    // 本次语法树已使用完毕，释放其占用的内存
 }    // 结束当前函数
 
 // 输出 ----------------------------------------------------------------------
 
 // 自动调整滚动位置
+static int editorLastRow(void) {    // 统一计算真实末尾行或有换行符时的虚拟末尾行
+    int last = E.numrows;    // 默认允许到达虚拟末尾行
+    if (last > 0 && E.row[last - 1].eol == EOL_NONE) last--;    // 没有末尾换行符时禁止进入不存在的下一行
+    return last;    // 返回从零开始计数的最大行号
+}    // 结束当前函数
+
+// 根据实际显示列和行号更新滚动偏移
 static void editorScroll(void) {    // 根据实际显示列和行号更新滚动偏移
     E.rx = 0;    // 默认虚拟行的光标显示列为零
     if (E.cy < E.numrows) E.rx = editorRowCxToRx(&E.row[E.cy], E.cx);    // 真实行中将字节位置转换为显示列
 
-    int last = E.numrows;    // 默认末尾换行之后可存在虚拟光标行
-    if (last > 0 && E.row[last - 1].eol == EOL_NONE) last--;    // 无末尾换行符时以最后真实行为终点
+    int last = editorLastRow();    // 取得最大可达文件行号
     int maxoff = last >= E.screenrows - 1 ? last - (E.screenrows - 1) : 0;    // 计算新窗口高度下的最大合理行偏移
     if (E.rowoff > maxoff) E.rowoff = maxoff;    // 窗口放大时自动补齐上方可见文本，避免多余空白
+    if (E.detachedView) return;    // 鼠标浏览时不强制跟随编辑光标
     if (E.cy < E.rowoff) E.rowoff = E.cy;    // 光标移到窗口上方时向上滚动
     if (E.cy - E.rowoff >= E.screenrows) E.rowoff = E.cy - E.screenrows + 1;    // 光标移到窗口下方时向下滚动
     if (E.rx < E.coloff) E.coloff = E.rx;    // 光标位于可视区域左侧时向左滚动
@@ -1333,13 +1545,59 @@ static const char *editorEncodingName(void) {    // 根据已缓存的行分类�
     return "ASCII";    // 所有原始字节均为 ASCII，仍可按 UTF-8 编辑和保存
 }    // 结束编码标签函数
 
-// 读取系统报告的电池剩余百分比，无法读取时返回 -1
-static int editorBatteryPercent(void) {    // 根据当前操作系统选择对应的电池接口
-#if defined(__APPLE__)    // macOS 使用 IOKit，无需执行外部命令
+// 电池采样结果：百分比与功率独立有效，功率方向以电池为参考
+typedef struct batterySample {    // 定义一次采样的返回值
+    int percent;    // 剩余电量百分比，-1 表示不可用
+    int powerValid;    // 功率是否可用，0 表示没有可靠的系统数据
+    int directionKnown;    // 是否知道充放电方向，0 表示只有功率大小
+    double watts;    // 电池端功率，正值充电，负值放电，单位 W
+} batterySample;    // 结束电池采样结构体
+
+#if defined(__APPLE__)    // macOS 的电池注册表数值读取辅助函数
+static int editorBatteryNumber(CFDictionaryRef properties, CFStringRef key, int64_t *value) {    // 读取指定键的有符号整数值
+    CFTypeRef number = CFDictionaryGetValue(properties, key);    // 获取字典中的数值对象（借用引用）
+    if (!number || CFGetTypeID(number) != CFNumberGetTypeID()) return 0;    // 缺失或类型不正确时拒绝使用
+    return CFNumberGetValue((CFNumberRef)number, kCFNumberSInt64Type, value) != 0;    // 转换成有符号 64 位整数
+}    // 结束注册表数字读取函数
+
+static int64_t editorBatterySignedCurrent(int64_t current) {    // 兼容部分电池将负电流保存为无符号 32 位数值的情况
+    if (current >= INT64_C(2147483648) && current <= INT64_C(4294967295)) current -= INT64_C(4294967296);    // 将 32 位补码恢复为负数
+    return current;    // 返回以 mA 为单位的有符号电流
+}    // 结束电流符号修正函数
+#elif defined(__linux__)    // Linux 使用 sysfs 电源属性文件
+static int editorBatteryReadText(const char *typePath, const char *name, char *out, size_t size) {    // 读取同一电池目录中的指定属性
+    char path[PATH_MAX];    // 保存属性文件完整路径
+    size_t len = strlen(typePath);    // 获取原始 type 路径长度
+    if (len < 4 || len - 4 > INT_MAX || size < 2 || size > INT_MAX) return 0;    // 检查路径及读取长度
+    int n = snprintf(path, sizeof(path), "%.*s%s", (int)(len - 4), typePath, name);    // 用属性名称替换末尾的 type
+    if (n < 0 || (size_t)n >= sizeof(path)) return 0;    // 路径过长时不尝试读取
+    FILE *fp = fopen(path, "r");    // 打开系统属性文件
+    if (!fp) return 0;    // 属性缺失时让调用方选择其他数据来源
+    int valid = fgets(out, (int)size, fp) != NULL;    // 读取一行系统属性值
+    fclose(fp);    // 及时释放文件描述符
+    if (valid) out[strcspn(out, "\r\n")] = '\0';    // 删除末尾换行符以便比较
+    return valid;    // 返回属性读取状态
+}    // 结束 sysfs 文本读取函数
+
+static int editorBatteryReadNumber(const char *path, const char *name, int64_t *value) {    // 读取 sysfs 的整数属性
+    char text[64];    // 保存系统提供的十进制数值
+    if (!editorBatteryReadText(path, name, text, sizeof(text))) return 0;    // 读取失败时不使用未初始化数据
+    char *end;    // 保存数值转换结束的位置
+    errno = 0;    // 清除之前的错误码
+    long long n = strtoll(text, &end, 10);    // 转换十进制字符串
+    if (errno || end == text || *end != '\0') return 0;    // 拒绝溢出及不完整数值
+    *value = (int64_t)n;    // 保存有效的整数属性
+    return 1;    // 返回成功
+}    // 结束 sysfs 数字读取函数
+#endif    // 结束平台专用辅助函数
+
+// 同一次定时采样读取电量及电池端功率，失败时不伪造数值
+static batterySample editorBatterySample(void) {    // 根据操作系统选择电池信息接口
+    batterySample sample = {-1, 0, 0, 0.0};    // 默认电量与功率均不可用
+#if defined(__APPLE__)    // macOS 保留 IOPS 电量接口并通过 IOKit 查询电池端功率
     int percent = -1;    // 默认电池信息不可用
     CFTypeRef info = IOPSCopyPowerSourcesInfo();    // 获取系统电源信息快照
-    if (!info) return -1;    // 获取失败时保留不可用标记
-    CFArrayRef sources = IOPSCopyPowerSourcesList(info);    // 获取快照中的电源设备列表
+    CFArrayRef sources = info ? IOPSCopyPowerSourcesList(info) : NULL;    // 电量查询失败时仍继续独立读取功率
     if (sources) {    // 仅在列表有效时遍历设备
         for (CFIndex i = 0; i < CFArrayGetCount(sources); i++) {    // 逐个检查电源设备
             CFDictionaryRef source = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(sources, i));    // 取得设备属性字典（借用引用）
@@ -1357,47 +1615,121 @@ static int editorBatteryPercent(void) {    // 根据当前操作系统选择对�
         }    // 结束电源设备遍历
         CFRelease(sources);    // 释放由 Copy 接口返回的电源列表
     }    // 结束电源列表处理
-    CFRelease(info);    // 释放系统电源信息快照
-    return percent;    // 返回读取到的电池百分比或不可用标记
-#elif defined(__linux__)    // Linux 读取 sysfs 中的电池容量
-    int percent = -1;    // 默认没有可读的电池数据
-    glob_t devices = {0};    // 初始化设备路径列表
-    if (glob("/sys/class/power_supply/*/type", 0, NULL, &devices) == 0) {    // 查找各电源设备的类型文件
-        for (size_t i = 0; i < devices.gl_pathc; i++) {    // 遍历找到的设备
-            const char *path = devices.gl_pathv[i];    // 获取当前设备的类型文件路径
-            FILE *fp = fopen(path, "r");    // 只读打开类型文件
-            if (!fp) continue;    // 忽略无法读取的设备
-            char type[32];    // 保存设备类型字符串
-            int battery = fgets(type, sizeof(type), fp) != NULL && strcmp(type, "Battery\n") == 0;    // 判断该设备是否为电池
-            fclose(fp);    // 关闭类型文件
-            if (!battery) continue;    // 跳过交流电源等其他设备
-            char capacity[PATH_MAX];    // 保存对应的容量文件路径
-            int n = snprintf(capacity, sizeof(capacity), "%.*scapacity", (int)(strlen(path) - 4), path);    // 用 capacity 替换路径末尾的 type
-            if (n < 0 || (size_t)n >= sizeof(capacity)) continue;    // 路径过长时忽略该设备
-            fp = fopen(capacity, "r");    // 打开系统报告的百分比文件
-            if (!fp) continue;    // 无容量信息时检查下一设备
-            int value;    // 保存读取到的电量数值
-            int valid = fscanf(fp, "%d", &value) == 1 && value >= 0 && value <= 100;    // 验证电量为有效百分比
-            fclose(fp);    // 关闭容量文件
-            if (valid) {    // 找到第一个可用电池时采用其数据
-                percent = value;    // 保存读取到的百分比
-                break;    // 结束设备搜索
-            }    // 结束电量检查
-        }    // 结束设备遍历
-    }    // 结束 sysfs 设备查找
-    globfree(&devices);    // 释放路径列表
-    return percent;    // 返回电池百分比或不可用标记
-#else    // 其他操作系统暂未接入电池管理接口
-    return -1;    // 显示 BAT --，不伪造电池数据
-#endif    // 结束平台相关电池查询
-}    // 结束电量查询函数
+    if (info) CFRelease(info);    // 仅释放成功获取的系统电源信息快照
+    sample.percent = percent;    // 保存 IOPS 报告的电量百分比
+    io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleSmartBattery"));    // 查找内置智能电池（匹配字典由接口消费）
+    if (!service) return sample;    // 台式机或没有电池设备时保留功率不可用状态
+    CFMutableDictionaryRef properties = NULL;    // 保存电池注册表属性的快照
+    kern_return_t result = IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0);    // 一次读取电池属性快照
+    IOObjectRelease(service);    // 释放 IOKit 服务句柄
+    if (result == KERN_SUCCESS && properties) {    // 只使用成功获取的属性字典
+        int64_t voltage = 0, current = 0;    // 保存电池电压（mV）及电流（mA）
+        int voltageValid = editorBatteryNumber(properties, CFSTR("Voltage"), &voltage);    // 读取电池端电压
+        int currentValid = editorBatteryNumber(properties, CFSTR("InstantAmperage"), &current);    // 优先读取瞬时电池电流
+        if (currentValid) current = editorBatterySignedCurrent(current);    // 将瞬时电流的无符号补码恢复为有符号数
+        if (!currentValid || current < -100000 || current > 100000) {    // 瞬时值缺失或明显无效时才使用备用电流
+            currentValid = editorBatteryNumber(properties, CFSTR("Amperage"), &current);    // 读取系统提供的备用电流，可能是平均值
+            if (currentValid) current = editorBatterySignedCurrent(current);    // 同样修正备用电流的符号
+        }    // 结束瞬时电流校验及备用值读取
+        if (voltageValid && currentValid && voltage > 0 && voltage <= 100000 && current >= -100000 && current <= 100000) {    // 排除无效值及异常电流
+            sample.watts = (double)voltage * (double)current / 1000000.0;    // 将 mV × mA 转换为 W，保留充放电符号
+            sample.powerValid = 1;    // 标记功率计算成功
+            sample.directionKnown = 1;    // macOS 电流正负号表示充放电方向
+        }    // 结束功率计算
+    }    // 结束属性快照处理
+    if (properties) CFRelease(properties);    // 释放属性字典
+#elif defined(__linux__)    // Linux 使用电源设备的 sysfs 属性
+    glob_t devices = {0};    // 初始化电源设备路径列表
+    if (glob("/sys/class/power_supply/*/type", 0, NULL, &devices) == 0) {    // 查找系统电源设备
+        for (size_t i = 0; i < devices.gl_pathc; i++) {    // 遍历设备类型路径
+            const char *path = devices.gl_pathv[i];    // 获取当前设备路径
+            char type[32], status[32];    // 保存设备类型和充放电状态
+            if (!editorBatteryReadText(path, "type", type, sizeof(type)) || strcmp(type, "Battery") != 0) continue;    // 仅采样电池设备
+            int64_t capacity, power, voltage, current;    // 保存电量、微瓦、微伏及微安数据
+            if (!editorBatteryReadNumber(path, "capacity", &capacity) || capacity < 0 || capacity > 100) continue;    // 忽略不可用电池并寻找有效电量
+            sample.percent = (int)capacity;    // 保存第一个有效电池的百分比
+            if (editorBatteryReadNumber(path, "power_now", &power)) {    // 优先读取驱动直接提供的瞬时功率（微瓦）
+                sample.watts = (double)power / 1000000.0;    // 将微瓦转换成瓦
+                sample.powerValid = 1;    // 标记功率可用
+            } else if (editorBatteryReadNumber(path, "voltage_now", &voltage) && voltage > 0 && editorBatteryReadNumber(path, "current_now", &current)) {    // 否则使用当前电压和电流计算
+                sample.watts = (double)voltage * (double)current / 1000000000000.0;    // 将微伏乘微安转换成瓦
+                sample.powerValid = 1;    // 标记计算结果可用
+            }    // 结束功率来源选择
+            if (sample.powerValid) {    // 只有功率有效时才需要处理方向
+                if (sample.watts < 0) sample.watts = -sample.watts;    // 统一为功率大小，不假定各驱动的符号一致
+                if (editorBatteryReadText(path, "status", status, sizeof(status))) {    // 根据明确的系统充放电状态确定符号
+                    if (strcmp(status, "Discharging") == 0) {    // 电池正在放电
+                        sample.watts = -sample.watts;    // 放电功率显示负值
+                        sample.directionKnown = 1;    // 标记方向已知
+                    } else if (strcmp(status, "Charging") == 0) sample.directionKnown = 1;    // 充电功率保留正值
+                }    // 结束充放电状态查询
+            }    // 结束功率方向处理
+            break;    // 与原版一致，只显示第一个有效电池
+        }    // 结束电源设备遍历
+    }    // 结束设备搜索
+    globfree(&devices);    // 释放 glob 分配的路径列表
+#endif    // 其他操作系统保留默认不可用状态
+    return sample;    // 返回本次电量和功率采样结果
+}    // 结束电池采样函数
 
-// 更新系统状态缓存；时钟每秒更新，电池使用单调时钟定期更新
+// 根据电量及充电状态选择 Nerd Fonts 3.x Material Design 电池图标
+static const char *editorBatteryIcon(int percent, int charging) {    // 返回静态 UTF-8 字符串，无须释放
+#if NERD_BATTERY_ICONS    // 启用图标时使用十一档电量形状
+    static const char *const normal[] = {    // 普通电池图标，按电量从低到高排列
+        "\U000f008e",    // 0%：空电池
+        "\U000f007a",    // 10%：第一档
+        "\U000f007b",    // 20%：第二档
+        "\U000f007c",    // 30%：第三档
+        "\U000f007d",    // 40%：第四档
+        "\U000f007e",    // 50%：半电量
+        "\U000f007f",    // 60%：第六档
+        "\U000f0080",    // 70%：第七档
+        "\U000f0081",    // 80%：第八档
+        "\U000f0082",    // 90%：第九档
+        "\U000f0079"     // 100%：满电池
+    };    // 结束普通电池图标表
+    static const char *const charge[] = {    // 充电时使用带闪电标记的对应图标
+        "\U000f089f",    // 0%：空电池充电
+        "\U000f089c",    // 10%：第一档充电
+        "\U000f0086",    // 20%：第二档充电
+        "\U000f0087",    // 30%：第三档充电
+        "\U000f0088",    // 40%：第四档充电
+        "\U000f089d",    // 50%：半电量充电
+        "\U000f0089",    // 60%：第六档充电
+        "\U000f089e",    // 70%：第七档充电
+        "\U000f008a",    // 80%：第八档充电
+        "\U000f008b",    // 90%：第九档充电
+        "\U000f0085"     // 100%：满电量充电
+    };    // 结束充电图标表
+    if (percent < 0) return "\U000f0091";    // 无有效电量时显示未知电池图标
+    if (percent > 100) percent = 100;    // 防止异常电量造成图标数组越界
+    int level = percent / 10;    // 以十个百分点为一档，只有满电才显示满格
+    return charging ? charge[level] : normal[level];    // 根据充电方向选择对应图标
+#else    // 未安装 Nerd Fonts 时可关闭图标以保持普通终端兼容性
+    (void)percent;    // 文本模式无需根据电量选择形状
+    (void)charging;    // 文本模式无需选择充电图标
+    return "BAT";    // 使用原有的纯 ASCII 电池标签
+#endif    // 结束图标选择
+}    // 结束电池图标函数
+
+// 格式化采样结果，方便刷新缓存及单元测试
+static void editorFormatBattery(batterySample sample) {    // 将电量和功率转成状态栏标签
+    E.powerDirection = !sample.powerValid || !sample.directionKnown ? 0 : (sample.watts > 0.0) - (sample.watts < 0.0);    // 单独保存真实充放电方向，避免绝对值丢失符号信息
+    E.batteryIcon = editorBatteryIcon(sample.percent, E.powerDirection > 0);    // 充电时显示闪电图标，其余状态显示普通图标
+    if (sample.percent >= 0) snprintf(E.batteryText, sizeof(E.batteryText), "%d%%", sample.percent);    // 输出电量百分比，图标由绘制函数单独输出
+    else snprintf(E.batteryText, sizeof(E.batteryText), "--");    // 电量不可用时使用占位符
+    if (!sample.powerValid) snprintf(E.powerText, sizeof(E.powerText), "-- W");    // 没有可靠数据时不假设功率为零
+    else {    // 有效功率统一显示绝对值，不再用正负号区分充放电
+        double watts = sample.watts < 0.0 ? -sample.watts : sample.watts;    // 将放电负功率转换为正的显示数值
+        if (watts < 0.005) watts = 0.0;    // 避免负零并保持两位小数的舍入一致
+        snprintf(E.powerText, sizeof(E.powerText), sample.directionKnown ? "%.2f W" : "%.2f W?", watts);    // 保留方向未知的问号提示，不添加正负号
+    }    // 结束功率显示格式化
+}    // 结束电池标签格式化函数
+
+// 更新系统状态缓存；时钟、电量及电池功率均按秒更新
 static void editorUpdateSystemStatus(void) {    // 不依赖键盘输入也能更新状态栏
     static time_t lastSecond;    // 保存上一次格式化的本地时间秒数
     static int clockReady = 0;    // 标记时钟是否已完成首次查询
-    static int64_t nextBattery = 0;    // 下次允许读取电池信息的单调时钟时间
-    static int batteryReady = 0;    // 标记电池是否已完成首次查询
     time_t now = time(NULL);    // 获取系统当前时间
     if (!clockReady || now != lastSecond) {    // 秒数变化或首次运行时才格式化时间
         struct tm local;    // 保存转换后的本地时间
@@ -1409,22 +1741,26 @@ static void editorUpdateSystemStatus(void) {    // 不依赖键盘输入也能�
         lastSecond = now;    // 记录最近一次处理的秒数
     }    // 结束时钟缓存更新
     int64_t tick = editorNowMs();    // 使用单调时钟，不受手动修改系统时间影响
-    if (!batteryReady || tick >= nextBattery) {    // 首次刷新或缓存到期时才读取电池
-        int percent = editorBatteryPercent();    // 获取当前系统电量
-        if (percent >= 0) snprintf(E.batteryText, sizeof(E.batteryText), "BAT %d%%", percent);    // 生成电量显示字符串
-        else snprintf(E.batteryText, sizeof(E.batteryText), "BAT --");    // 无电池或查询失败时显示不可用标记
-        batteryReady = 1;    // 标记电池缓存已初始化
-        nextBattery = editorNowMs() + BATTERY_INTERVAL_MS;    // 安排下一次电池查询时间
+    if (nextBattery == 0 || tick >= nextBattery) {    // 首次刷新或到达固定的一秒采样期限
+        if (nextBattery == 0) nextBattery = tick;    // 首次采样时建立单调时钟基准
+        batterySample sample = editorBatterySample();    // 重新查询电量及功率，不复用上一次的 IOKit 属性快照
+        editorFormatBattery(sample);    // 同时更新两个状态栏标签的缓存
+        int64_t done = editorNowMs();    // 获取采样结束时刻，防止系统查询较慢时连续补采
+        nextBattery += ((done - nextBattery) / BATTERY_INTERVAL_MS + 1) * BATTERY_INTERVAL_MS;    // 保持固定的一秒节拍，跳过已错过的周期，不累积查询延迟
     }    // 结束电池缓存更新
 }    // 结束系统状态更新函数
 
-// 绘制 Mocha 状态栏（模式、文件名、语法状态、光标位置、编码、电量及时间）
+// 绘制 Mocha 状态栏（模式、文件名、语法状态、光标位置、编码、电量、功率及时间）
 static void editorDrawStatusBar(struct abuf *ab) {    // 使用颜色分区代替原来的反白状态栏
     char position[80];    // 保存右侧行列信息
     snprintf(position, sizeof(position), " %d:%d ", E.cy + 1, E.rx + 1);    // 使用从 1 开始的行号和显示列
-    char encoding[32], battery[24], clock[24];    // 保存带有两侧空格的系统信息标签
+    char encoding[32], battery[24], power[32], clock[24];    // 保存带有两侧空格的系统信息标签
     snprintf(encoding, sizeof(encoding), " %s ", editorEncodingName());    // 生成编码标签
-    snprintf(battery, sizeof(battery), " %s ", E.batteryText);    // 生成电量标签
+    snprintf(battery, sizeof(battery), " %s ", E.batteryText);    // 生成图标后面的纯 ASCII 电量标签
+    const char *batteryIcon = E.batteryIcon ? E.batteryIcon : "BAT";    // 初次采样前使用安全的文本占位
+    int iconWidth = strcmp(batteryIcon, "BAT") == 0 ? 3 : NERD_BATTERY_ICON_WIDTH;    // Nerd Fonts Mono 图标占一列，不能按四个 UTF-8 字节计算
+    int batteryWidth = 1 + iconWidth + (int)strlen(battery);    // 计入前导空格、图标列和电量标签列
+    snprintf(power, sizeof(power), " %s ", E.powerText);    // 生成功率大小标签，不带正负号
     snprintf(clock, sizeof(clock), " %s ", E.clockText);    // 生成本地时间标签
     int right = 0;    // 记录全部可见右侧标签的显示宽度
     int room = E.screencols > 18 ? E.screencols - 18 : 0;    // 至少为左侧模式及文件名预留十八列
@@ -1434,8 +1770,10 @@ static void editorDrawStatusBar(struct abuf *ab) {    // 使用颜色分区代�
     if (showEncoding) right += (int)strlen(encoding);    // 计入编码标签的列宽
     int showClock = (int)strlen(clock) <= room - right;    // 优先于电量为时钟预留空间
     if (showClock) right += (int)strlen(clock);    // 计入时钟标签的列宽
-    int showBattery = (int)strlen(battery) <= room - right;    // 剩余空间足够时显示电量
-    if (showBattery) right += (int)strlen(battery);    // 计入电量标签的列宽
+    int showBattery = batteryWidth <= room - right;    // 按实际显示列判断电池标签是否能够完整显示
+    if (showBattery) right += batteryWidth;    // 计入图标和百分比的完整列宽
+    int showPower = (int)strlen(power) <= room - right;    // 窄窗口空间不足时优先隐藏功率标签
+    if (showPower) right += (int)strlen(power);    // 计入功率标签所需的显示列数
     int available = E.screencols - right;    // 为左侧模式、文件名及语法状态保留剩余列
     int used = 0;    // 记录左侧实际使用的显示列
     if (E.mode == MODE_INSERT) {    // 插入模式使用绿色标签，与普通模式明显区分
@@ -1475,8 +1813,17 @@ static void editorDrawStatusBar(struct abuf *ab) {    // 使用颜色分区代�
     }    // 结束编码标签绘制
     if (showBattery) {    // 有足够空间时显示电池状态
         abAppend(ab, MOCHA_SURFACE_BG MOCHA_GREEN, sizeof(MOCHA_SURFACE_BG MOCHA_GREEN) - 1);    // 使用绿色文字显示剩余电量
-        editorDrawLabel(ab, battery, (int)strlen(battery));    // 输出电量百分比或不可用标记
+        abAppend(ab, " ", 1);    // 在电池图标左边保留一列空格
+        abAppend(ab, batteryIcon, strlen(batteryIcon));    // 完整输出私用区图标字节，避免旧版 wcwidth 将图标替换为问号
+        editorDrawLabel(ab, battery, (int)strlen(battery));    // 输出图标右侧空格、电量百分比及末尾空格
     }    // 结束电量标签绘制
+    if (showPower) {    // 在电量和时间之间显示电池端功率
+        if (strcmp(E.powerText, "-- W") == 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_OVERLAY, sizeof(MOCHA_MANTLE_BG MOCHA_OVERLAY) - 1);    // 功率不可用时显示灰色占位符
+        else if (E.powerDirection > 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_GREEN, sizeof(MOCHA_MANTLE_BG MOCHA_GREEN) - 1);    // 充电功率使用 Mocha 绿色
+        else if (E.powerDirection < 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_RED, sizeof(MOCHA_MANTLE_BG MOCHA_RED) - 1);    // 放电功率使用 Mocha 红色
+        else abAppend(ab, MOCHA_MANTLE_BG MOCHA_OVERLAY, sizeof(MOCHA_MANTLE_BG MOCHA_OVERLAY) - 1);    // 零功率或方向未知时使用中性灰色
+        editorDrawLabel(ab, power, (int)strlen(power));    // 输出实时功率或不可用占位符
+    }    // 结束功率标签绘制
     if (showClock) {    // 有足够空间时在最右边显示时钟
         abAppend(ab, MOCHA_MAUVE_BG MOCHA_DARK, sizeof(MOCHA_MAUVE_BG MOCHA_DARK) - 1);    // 使用紫色背景突出本地时间
         editorDrawLabel(ab, clock, (int)strlen(clock));    // 输出时分秒字符串
@@ -1515,8 +1862,11 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     static int oldMode = -1;    // 缓存上一帧编辑模式，即使光标位置未变也能触发模式刷新
     static char oldClock[sizeof(E.clockText)] = "";    // 保存上一帧已经显示的时间
     static char oldBattery[sizeof(E.batteryText)] = "";    // 保存上一帧已经显示的电量
+    static char oldPower[sizeof(E.powerText)] = "";    // 保存上一帧已经显示的功率
+    static int oldPowerDirection = 0;    // 缓存上一帧功率方向，即使绝对值相同也能刷新颜色和图标
     static const char *oldEncoding = "";    // 保存上一帧的编码标签（静态字符串）
     static char oldMessage[sizeof(E.statusmsg)] = "";    // 保存上一帧实际可见的消息
+    editorUpdateSystemStatus();    // 即使窗口过小或暂时不可见，也按固定期限更新电池与时钟
     editorUpdateWindowSize();    // 即使空闲也检查终端是否发生缩放
     if (E.terminalrows == 0 || E.screencols == 0) return;    // 窗口暂时不可见时不输出
     ab.len = 0;    // 清空本帧使用长度但保留已经分配的内存
@@ -1533,7 +1883,6 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
         screenChanged = 0;    // 本次尺寸变化已经处理完毕
         return;    // 等待窗口恢复正常大小
     }    // 结束小窗口处理
-    editorUpdateSystemStatus();    // 按缓存期限更新时钟及电池状态
     const char *encoding = editorEncodingName();    // 获取当前缓冲区编码标签，不扫描全文
     int textChanged = E.syntaxDirty;    // 记录文本是否发生变化，解析函数会清除该标记
     editorUpdateSyntax();    // 只在实际编辑后重新解析，滚轮和光标移动均复用缓存
@@ -1544,9 +1893,10 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     int syntax = E.parser != NULL && !E.syntaxLimited;    // 计算当前状态栏的 Tree-sitter 显示状态
     int modeChanged = oldMode != (int)E.mode;    // 判断普通、插入或命令模式是否发生切换
     int statusChanged = screenChanged || modeChanged || oldCy != E.cy || oldRx != E.rx || oldRows != E.numrows || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
-        strcmp(oldClock, E.clockText) != 0 || strcmp(oldBattery, E.batteryText) != 0 || strcmp(oldEncoding, encoding) != 0;    // 时间、电量或编码发生变化时也需要更新状态栏
+        strcmp(oldClock, E.clockText) != 0 || strcmp(oldBattery, E.batteryText) != 0 || strcmp(oldPower, E.powerText) != 0 || oldPowerDirection != E.powerDirection || strcmp(oldEncoding, encoding) != 0;    // 时间、电量、功率或编码变化时更新状态栏
     const char *message = E.mode == MODE_COMMAND ? E.command : (E.leaderPending ? " SPC w:write | SPC q:quit" : (time(NULL) - E.statusmsg_time < 5 ? E.statusmsg : ""));    // 缓存当前命令内容或可见的普通消息
     int messageChanged = screenChanged || modeChanged || strcmp(oldMessage, message) != 0;    // 模式切换、命令输入或消息变化时刷新底栏
+    int cursorVisible = E.mode == MODE_COMMAND || (E.cy >= E.rowoff && E.cy - E.rowoff < E.screenrows && E.rx >= E.coloff && E.rx - E.coloff < E.screencols);    // 判断编辑光标是否在可视区
     int cursorChanged = oldCy != E.cy || oldRx != E.rx || oldRowoff != E.rowoff || oldColoff != E.coloff;    // 判断终端光标的位置是否变化
     if (!full && !delta && !statusChanged && !messageChanged && !cursorChanged) return;    // 画面未变化时完全跳过终端写入
     abAppend(&ab, "\x1b[?2026h", 8);    // 开始同步屏幕更新，支持该协议的终端会合并显示
@@ -1567,12 +1917,12 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
         int col = 2 + E.commandLen - editorCommandOffset();    // 冒号占一列，光标位于可见命令末尾
         if (col > E.screencols) col = E.screencols;    // 极窄窗口中也不能让光标超出右边界
         editorPosition(&ab, E.screenrows + 2, col);    // 将光标定位到最后一行
-    } else editorPosition(&ab, E.cy - E.rowoff + 1, E.rx - E.coloff + 1);    // 其他模式恢复正文光标位置
+    } else if (cursorVisible) editorPosition(&ab, E.cy - E.rowoff + 1, E.rx - E.coloff + 1);    // 不向屏幕外发送非法光标坐标    // 其他模式恢复正文光标位置
     if (modeChanged || screenChanged) {    // 只在模式或窗口尺寸变化时重新设置光标形状
         const char *style = E.mode == MODE_NORMAL ? "\x1b[2 q" : "\x1b[6 q";    // 普通模式使用方块，插入及命令模式使用竖线
         abAppend(&ab, style, strlen(style));    // 将 DECSCUSR 光标形状指令加入同步刷新缓冲区
     }    // 结束光标样式切换
-    abAppend(&ab, "\x1b[?25h", 6);    // 恢复当前模式光标的可见性
+    if (cursorVisible) abAppend(&ab, "\x1b[?25h", 6);    // 编辑光标不在可视区时保持隐藏    // 恢复当前模式光标的可见性
     abAppend(&ab, "\x1b[?2026l", 8);    // 结束同步输出并提交完整画面
     writeAll(ab.b, ab.len);    // 一次性完整发送本帧的全部变化
     screenChanged = 0;    // 清除已经处理的窗口变化标记
@@ -1587,6 +1937,8 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     oldMode = (int)E.mode;    // 保存本帧模式，避免空闲时重复发送光标样式
     snprintf(oldClock, sizeof(oldClock), "%s", E.clockText);    // 缓存本帧已经绘制的时间
     snprintf(oldBattery, sizeof(oldBattery), "%s", E.batteryText);    // 缓存本帧已经绘制的电量
+    snprintf(oldPower, sizeof(oldPower), "%s", E.powerText);    // 缓存本帧已经绘制的功率
+    oldPowerDirection = E.powerDirection;    // 缓存已经绘制的功率方向
     oldEncoding = encoding;    // 保存本帧编码标签，避免无变化时刷新状态栏
     snprintf(oldMessage, sizeof(oldMessage), "%s", message);    // 保存本帧可见消息，用于下次比较
 }    // 结束按需刷新函数
@@ -1635,12 +1987,6 @@ static void editorMoveCursor(int key) {    // 移动光标：左右按编辑单�
 }    // 结束当前函数
 
 // 获取编辑器可到达的最后一行
-static int editorLastRow(void) {    // 统一计算真实末尾行或有换行符时的虚拟末尾行
-    int last = E.numrows;    // 默认允许到达虚拟末尾行
-    if (last > 0 && E.row[last - 1].eol == EOL_NONE) last--;    // 没有末尾换行符时禁止进入不存在的下一行
-    return last;    // 返回从零开始计数的最大行号
-}    // 结束当前函数
-
 // 根据屏幕坐标定位编辑光标
 static void editorMouseClick(void) {    // 鼠标左键点击文本区时定位到合法 UTF-8 编辑边界
     if (E.mousey < 1 || E.mousey > E.screenrows || E.mousex < 1 || E.mousex > E.screencols) return;    // 忽略状态栏、消息栏和窗口外点击
@@ -1657,25 +2003,34 @@ static void editorMouseScroll(int key) {    // 每次滚轮报告向上或向下
     if (E.screenrows <= 0 || E.screencols <= 0) return;    // 过小或不可见窗口不处理滚轮
     int last = editorLastRow();    // 获取最大可达文件行号
     int maxoff = last >= E.screenrows - 1 ? last - (E.screenrows - 1) : 0;    // 限制视图末端，避免继续滚动到大量空行
-    int target = E.cy < E.numrows ? editorRowCxToRx(&E.row[E.cy], E.cx) : 0;    // 记录滚动前的光标显示列
-    if (key == MOUSE_UP) E.rowoff = E.rowoff > MOUSE_SCROLL_LINES ? E.rowoff - MOUSE_SCROLL_LINES : 0;    // 向上滚动一行，不超过文件开头
-    else if (E.rowoff < maxoff) E.rowoff += maxoff - E.rowoff < MOUSE_SCROLL_LINES ? maxoff - E.rowoff : MOUSE_SCROLL_LINES;    // 向下滚动一行，不超过文件末尾
-    int bottom = E.screenrows - 1 > last - E.rowoff ? last : E.rowoff + E.screenrows - 1;    // 计算新的可视区域末行
-    int oldcy = E.cy;    // 保存滚动前光标行号
-    if (E.cy < E.rowoff) E.cy = E.rowoff;    // 光标离开视图上边缘时移至第一可见行
-    if (E.cy > bottom) E.cy = bottom;    // 光标离开视图下边缘时移至最后可见行
-    if (E.cy != oldcy) E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;    // 光标被移动时保留尽可能接近的显示列
+    if (key == MOUSE_UP) E.rowoff = E.rowoff > MOUSE_SCROLL_LINES ? E.rowoff - MOUSE_SCROLL_LINES : 0;    // 向上移动视图
+    else if (E.rowoff < maxoff) E.rowoff += maxoff - E.rowoff < MOUSE_SCROLL_LINES ? maxoff - E.rowoff : MOUSE_SCROLL_LINES;    // 向下移动视图
+    E.detachedView = 1;    // 滚动不改变文本中的编辑光标
 }    // 结束当前函数
 
 // 执行底部输入的命令
+// 普通退出必须保护尚未写入磁盘的修改
+static void editorQuit(int force) {    // force 为 1 时允许显式放弃修改
+    if (E.dirty && !force) {    // 检查是否有未保存内容
+        editorSetStatusMessage(" Unsaved changes: :write or :quit!");    // 告知保存或强制退出方式
+        return;    // 保持编辑器运行
+    }    // 结束修改状态检查
+    exit(EXIT_SUCCESS);    // 正常退出并执行终端恢复函数
+}    // 结束退出函数
+
+static void editorResetCommand(void) {    // 清空命令输入及其补全状态
+    E.commandCompleteIndex = -1;    // 结束候选循环
+    E.commandLen = 0;    // 清除命令长度
+    E.command[0] = '\0';    // 恢复为空字符串
+}    // 结束命令重置函数
+
 static void editorExecuteCommand(void) {    // 回车后识别命令并返回普通模式
     E.mode = MODE_NORMAL;    // 命令执行完毕后恢复普通模式和方块光标
-    E.commandCompleteIndex = -1;    // 结束本次命令的候选循环
     if (strcmp(E.command, "write") == 0) editorSave();    // 保存当前文件，复用原有安全保存函数
-    else if (strcmp(E.command, "quit") == 0) exit(0);    // 正常退出并执行原有终端恢复回调
+    else if (strcmp(E.command, "quit") == 0) editorQuit(0);    // 普通退出保护未保存文本
+    else if (strcmp(E.command, "quit!") == 0) editorQuit(1);    // 显式强制退出    // 正常退出并执行原有终端恢复回调
     else if (E.commandLen != 0) editorSetStatusMessage(" Unknown command: %s", E.command);    // 非空且未知的命令在消息栏提示
-    E.commandLen = 0;    // 清除本次命令的长度
-    E.command[0] = '\0';    // 将命令缓冲区恢复为空字符串
+    editorResetCommand();    // 执行结束后清空命令及补全状态
 }    // 结束命令执行函数
 
 // 自动补全命令：非空前缀匹配完整命令，空前缀可以循环选择候选
@@ -1707,9 +2062,7 @@ static void editorProcessCommandKey(int ch) {    // 当前只支持 ASCII 命令
     switch (ch) {    // 根据按键类型处理命令输入
         case '\x1b':    // ESC 取消当前命令
             E.mode = MODE_NORMAL;    // 返回普通模式，正文光标位置保持不变
-            E.commandCompleteIndex = -1;    // 取消命令时清除补全候选状态
-            E.commandLen = 0;    // 清除已经输入的命令长度
-            E.command[0] = '\0';    // 清空命令字符串
+            editorResetCommand();    // 取消命令时统一清空输入和补全状态
             break;    // 结束取消命令处理
         case '\r':    // 回车键执行命令
         case '\n':    // 同时接受 LF 形式的回车事件
@@ -1723,9 +2076,6 @@ static void editorProcessCommandKey(int ch) {    // 当前只支持 ASCII 命令
         case '\t':    // Tab 键用于命令自动补全
             editorCompleteCommand();    // 补全命令但不执行，等待用户按回车确认
             break;    // 保持命令模式
-        case CTRL_KEY('c'):    // 已取消 Ctrl-C 退出功能
-        case CTRL_KEY('s'):    // 已取消 Ctrl-S 保存功能
-            break;    // 忽略旧快捷键，不修改命令内容
         default:    // 其他按键仅接受可打印 ASCII 字符
             if (ch >= 32 && ch <= 126 && (size_t)E.commandLen < sizeof(E.command) - 1) {    // 检查字符范围及缓冲区剩余空间
                 E.commandCompleteIndex = -1;    // 手动输入后结束候选循环
@@ -1737,7 +2087,25 @@ static void editorProcessCommandKey(int ch) {    // 当前只支持 ASCII 命令
 }    // 结束命令输入函数
 
 // 处理键盘输入及鼠标事件
+static int editorIsTextKey(int ch) {    // 判断按键是否允许作为正文字符输入
+    return ch == '\t' || (ch >= 32 && ch <= 0x10ffff && !(ch >= 0x7f && ch <= 0x9f));    // 保留 Tab 和非控制 Unicode 码点，过滤特殊键与控制字符
+}    // 结束正文输入判断
+
 static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unicode 按键或鼠标事件
+    if (ch == PASTE_BEGIN) { pasteActive = 1; pasteCR = 0; return; }    // 开始粘贴，禁止将文本误认为命令
+    if (ch == PASTE_END) { pasteActive = 0; pasteCR = 0; return; }    // 粘贴结束，恢复正常按键处理
+    if (pasteActive) {    // 粘贴时仅在插入模式写入正文
+        if (E.mode != MODE_INSERT) return;    // 普通模式和命令模式不执行粘贴内容
+        E.detachedView = 0;    // 粘贴编辑时跟随光标
+        if (ch == '\r' || ch == '\n') {    // 处理不同平台的换行形式
+            if (ch != '\n' || !pasteCR) editorInsertNewline();    // CRLF 只产生一个换行
+            pasteCR = ch == '\r';    // 记录前一字符是否为 CR
+        } else {    // 处理非换行数据
+            pasteCR = 0;    // 清除上一字符的 CR 标记
+            if (editorIsTextKey(ch)) editorInsertChar(ch);    // 插入合法字符，忽略控制字符
+        }    // 结束粘贴字符处理
+        return;    // 不执行普通按键绑定
+    }    // 结束粘贴事件处理
     if (E.mode == MODE_COMMAND) {    // 命令模式拥有独立的输入处理逻辑
         editorProcessCommandKey(ch);    // 所有按键优先交给命令输入函数
         return;    // 不再进入正文编辑及导航分支
@@ -1749,7 +2117,7 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
                 editorSave();    // 复用原有的安全保存函数
                 return;    // 保存后保持普通模式
             }    // 结束保存快捷键判断
-            if (ch == 'q') exit(0);    // 空格后按小写 q 正常退出并恢复终端
+            if (ch == 'q') { editorQuit(0); return; }    // 空格 q 同样保护未保存文本    // 空格后按小写 q 正常退出并恢复终端
         }    // 结束前缀组合键处理，其他按键继续原有逻辑
         if (ch == ' ') {    // 普通模式按空格开启新的前缀组合
             E.leaderPending = 1;    // 等待用户输入 w 或 q，不写入正文
@@ -1757,9 +2125,7 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
         }    // 结束空格前缀判断
     }    // 结束普通模式前缀处理
     if (E.mode == MODE_NORMAL && ch == ':') {    // 只有普通模式下按冒号才进入命令模式
-        E.commandCompleteIndex = -1;    // 每次进入命令模式都重置候选状态
-        E.commandLen = 0;    // 从空命令开始输入
-        E.command[0] = '\0';    // 初始化命令字符串
+        editorResetCommand();    // 每次进入命令模式时从空命令开始
         E.mode = MODE_COMMAND;    // 切换模式，下一帧显示冒号及底部竖线光标
         return;    // 不将冒号写入正文
     }    // 结束冒号模式切换
@@ -1767,20 +2133,20 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
         E.mode = MODE_NORMAL;    // 切换模式，不改变文本及当前 UTF-8 光标位置
         return;    // 不将 ESC 控制字符写入文本
     }    // 结束 ESC 模式切换
-    if (E.mode == MODE_NORMAL && ch == 'i') {    // 普通模式按小写 i 进入插入模式
+    if (E.mode == MODE_NORMAL && ch == 'i') {
+        E.detachedView = 0;    // 进入插入模式时重新跟随编辑光标    // 普通模式按小写 i 进入插入模式
         E.mode = MODE_INSERT;    // 切换为允许编辑的模式，下一帧更新状态栏和光标
         return;    // 模式切换命令本身不写入文件
     }    // 结束 i 模式切换
 
+    if (ch == MOUSE_CLICK || ch == ARROW_UP || ch == ARROW_DOWN || ch == ARROW_LEFT || ch == ARROW_RIGHT || ch == PAGE_UP || ch == PAGE_DOWN || (E.mode == MODE_INSERT && ch != MOUSE_UP && ch != MOUSE_DOWN)) E.detachedView = 0;    // 键盘编辑、导航或点击时重新跟随光标
     switch (ch) {    // 按照按键类型分派处理逻辑
         case -1:    // 读取超时时不修改文本
             break;    // 结束本次超时处理
+        case '\n':    // 粘贴文本中的 LF 同样表示换行
         case '\r':    // 回车键表示插入换行
             if (E.mode == MODE_INSERT) editorInsertNewline();    // 仅插入模式允许拆分文本
             break;    // 结束回车处理
-        case CTRL_KEY('c'):    // 已取消 Ctrl-C 退出快捷键
-        case CTRL_KEY('s'):    // 已取消 Ctrl-S 保存快捷键
-            break;    // 普通及插入模式都忽略这两个控制键
         case BACKSPACE:    // 处理向后删除键
             if (E.mode == MODE_INSERT) editorDelChar();    // 仅插入模式允许向后删除完整单元
             break;    // 结束退格处理
@@ -1807,8 +2173,7 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
             {    // 建立翻页局部变量作用域
                 if (E.screenrows <= 0 || E.screencols <= 0) break;    // 窗口过小时不执行翻页
                 int target = E.cy < E.numrows ? editorRowCxToRx(&E.row[E.cy], E.cx) : 0; // 记录翻页前的显示列
-                int last = E.numrows;          // 默认允许到达虚拟末尾行
-                if (last > 0 && E.row[last - 1].eol == EOL_NONE) last--; // 无末尾换行时最后一行即终点
+                int last = editorLastRow();    // 复用文件末尾行的统一计算规则
                 if (ch == PAGE_UP) E.cy = E.rowoff > E.screenrows ? E.rowoff - E.screenrows : 0; // 向上翻一屏
                 else {                        // 向下翻页时限制在文件末尾
                     int distance = E.screenrows - 1; // 从当前屏幕底部继续翻页
@@ -1824,11 +2189,9 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
         case ARROW_RIGHT:    // 右方向键
             editorMoveCursor(ch);    // 调用统一的 UTF-8 光标移动函数
             break;    // 结束方向键处理
-        case CTRL_KEY('l'):    // Ctrl-L 保留原有无操作行为
-            break;    // 忽略该按键
         default:    // 其他键仅在插入模式下进入字符输入分支
             // 不将未处理的控制键写入文本
-            if (E.mode == MODE_INSERT && (ch == '\t' || (ch >= 32 && ch <= 0x10ffff && !(ch >= 0x7f && ch <= 0x9f)))) editorInsertChar(ch);    // 仅插入模式写入 Tab 或合法的非控制 Unicode 码点
+            if (E.mode == MODE_INSERT && editorIsTextKey(ch)) editorInsertChar(ch);    // 仅插入模式写入 Tab 或合法的非控制 Unicode 码点
             break;    // 结束普通字符处理
     }    // 结束当前代码块
 }    // 结束当前函数
@@ -1836,39 +2199,23 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
 // 初始化 --------------------------------------------------------------------
 
 // 初始化编辑器属性
-static void initEditor(void) {    // 初始化编辑器属性
-    E.cx = 0;    // 初始化原始文本光标字节偏移
-    E.cy = 0;    // 初始化光标行号
-    E.rx = 0;    // 初始化光标显示列
-    E.rowoff = 0;    // 初始化垂直滚动偏移
-    E.coloff = 0;    // 初始化水平滚动偏移
-    E.numrows = 0;    // 初始没有真实文本行
-    E.mode = MODE_NORMAL;    // 启动时默认进入普通模式，禁止直接编辑文本
-    E.leaderPending = 0;    // 初始没有等待中的空格组合键
-    E.commandCompleteIndex = -1;    // 初始没有正在循环的命令候选
-    E.commandLen = 0;    // 初始命令长度为零
-    E.command[0] = '\0';    // 初始化空命令字符串
-    E.dirty = 0;    // 初始缓冲区没有修改
-    E.eol = EOL_LF;    // 默认使用 LF 换行符
-    E.row = NULL;    // 初始化行数组指针
-    E.filename = NULL;    // 初始化文件名指针
-    E.newfile = 0;    // 默认不是尚未创建的新文件
-    E.parser = NULL;    // 初始化 Tree-sitter 解析器指针
-    E.query = NULL;    // 初始化语法高亮 Query 指针
-    E.syntaxDirty = 1;    // 初次显示时需要计算语法高亮
-    E.syntaxLimited = 0;    // 默认尚未达到高亮文件大小限制
-    E.statusmsg[0] = '\0';    // 将状态消息设置为空字符串
-    E.statusmsg_time = 0;    // 初始化消息时间戳
-    memset(E.encodingCounts, 0, sizeof(E.encodingCounts));    // 初始化各类编码的行数统计
-    E.clockText[0] = '\0';    // 初始化时钟缓存，首帧读取真实时间
-    E.batteryText[0] = '\0';    // 初始化电量缓存，首帧读取系统电池信息
+static void editorFreeBuffer(void) {    // 退出时释放编辑缓冲区及文件名
+    for (int i = 0; i < E.numrows; i++) {    // 遍历仍在使用的文本行
+        editorFreeRow(&E.row[i]);    // 统一释放当前行的所有资源
+    }    // 结束行资源释放
+    free(E.row);    // 释放行数组
+    free(E.filename);    // 释放文件路径
+    E.row = NULL; E.filename = NULL; E.numrows = 0;    // 清空编辑器缓冲区状态
+}    // 结束缓冲区清理函数
 
-    E.terminalrows = 0;    // 首次刷新时查询窗口行数并清除旧布局
-    E.screenrows = 0;    // 首次刷新时计算文本区域高度
-    E.screencols = 0;    // 首次刷新时查询窗口列数
-    E.mousex = 0;    // 初始化鼠标列坐标
-    E.mousey = 0;    // 初始化鼠标行坐标
-}    // 结束当前函数
+static void initEditor(void) {    // 初始化编辑器启动时的非零默认值
+    // E 是全局变量，C 语言保证其数值成员为零、指针成员为空；本函数只在 main 中调用一次。
+    E.mode = MODE_NORMAL;    // 默认进入普通模式，禁止直接编辑正文
+    editorResetCommand();    // 补全候选默认使用 -1，命令缓冲区为空
+    E.eol = EOL_LF;    // 默认采用 Unix 换行符
+    E.syntaxDirty = 1;    // 第一帧需要计算语法高亮
+    E.batteryIcon = "BAT";    // 首次采样之前使用纯文本电池占位符
+}    // 结束编辑器初始化函数
 
 int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
     if (argc != 2) {    // 检查是否恰好提供一个文件名
@@ -1886,8 +2233,10 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
         fprintf(stderr, "需要可用的 UTF-8 locale\n"); // 提示用户配置终端字符环境
         return EXIT_FAILURE;                  // 在进入 Raw Mode 前安全退出
     }    // 结束当前代码块
+    editorInstallSignals();    // 在进入 Raw Mode 前安装退出处理
     enableRawMode();    // 进入 Raw Mode，直接接收终端字节输入
     initEditor();    // 初始化编辑器运行状态
+    if (atexit(editorFreeBuffer) != 0) { errno = ENOMEM; die("atexit buffer"); }    // 注册缓冲区清理，语法清理会先执行    // 初始化编辑器运行状态
     editorOpen(filename);    // 读取指定文件并构建行及渲染缓存
 
     editorInitTreeSitter();    // 打开 .c 或 .h 文件时初始化高亮；正常启动不主动显示帮助，仅保留真实错误提示
@@ -1895,19 +2244,23 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
     editorRefreshScreen();    // 启动时立即绘制第一帧
     int64_t nextFrame = editorNowMs() + FRAME_INTERVAL_MS;    // 记录下一次允许绘制的最早时间
     int pendingFrame = 0;    // 标记是否存在尚未提交显示的输入变化
-    while (1) {    // 进入以输入事件和帧时间驱动的主循环
+    while (!stopSignal) {    // 进入以输入事件和帧时间驱动的主循环
         int64_t now = editorNowMs();    // 取得当前单调时钟时间
         int timeout = INPUT_IDLE_MS;    // 空闲时最多等待一百毫秒，以检查尺寸和消息过期
         if (pendingFrame) timeout = now < nextFrame ? (int)(nextFrame - now) : 0;    // 有待绘制变化时等待到下一帧
+        int64_t batteryWake = nextBattery > nextFrame ? nextBattery : nextFrame;    // 电池到期时唤醒事件循环，但不突破屏幕帧率上限
+        if (batteryWake <= now) timeout = 0;    // 电池采样已到期，立即处理本轮刷新
+        else if (batteryWake - now < timeout) timeout = (int)(batteryWake - now);    // 避免空闲等待越过下一次电池采样期限
         if (inputPos < inputLen) timeout = 0;    // 已有缓存输入时无需再次等待终端
         struct pollfd fd = {STDIN_FILENO, POLLIN, 0};    // 监听终端是否有可读取的输入
         int ready = poll(&fd, 1, timeout);    // 等待输入或刷新期限，空闲时不占用 CPU 忙等
+        if (stopSignal) break;    // 被终止信号唤醒后停止处理输入
         if (ready < 0 && errno != EINTR) die("等待终端输入失败");    // 除信号中断外的错误均安全退出
         if (ready > 0 && (fd.revents & (POLLERR | POLLNVAL | POLLHUP))) break;    // 终端断开时退出并恢复终端属性
         if (editorUpdateWindowSize()) pendingFrame = 1;    // 缩放时安排一帧完整重绘
         if (E.screenrows > 0 && E.screencols > 0 && screenChanged) editorScroll();    // 先按新尺寸校正偏移再处理输入
         int64_t batchEnd = editorNowMs() + FRAME_INTERVAL_MS / 2;    // 限制每批输入处理时间，避免高频滚轮长时间阻塞绘制
-        for (int i = 0; i < INPUT_BATCH_MAX; i++) {    // 合并多个已经到达的键盘和鼠标事件
+        for (int i = 0; i < INPUT_BATCH_MAX && !stopSignal; i++) {    // 合并多个已经到达的键盘和鼠标事件
             int key = editorReadKey();    // 非阻塞读取完整的 Unicode 或终端事件
             if (key != -1) {    // 只有完整事件才更新编辑器状态
                 editorProcessKeypress(key);    // 逐个处理事件，保持键盘和鼠标的输入顺序
@@ -1924,5 +2277,5 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
         }    // 结束帧调度
     }    // 结束主事件循环
 
-    return 0;    // 主循环正常不会结束，保留成功返回值
+    return stopSignal ? 128 + (int)stopSignal : 0;    // 主循环正常不会结束，保留成功返回值
 }    // 结束当前函数
