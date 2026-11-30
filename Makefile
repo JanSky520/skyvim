@@ -9,8 +9,8 @@ endif
 PKG_CONFIG ?= pkg-config
 GIT ?= git
 
-# 优先使用当前版本源码；若仓库中已改名为 skyvim.c，则自动使用该文件。
-SOURCE ?= $(if $(wildcard skyvim_status.c),skyvim_status.c,skyvim.c)
+# 默认只编译正式源码 skyvim.c，防止旧版本文件抢占构建目标。
+SOURCE ?= skyvim.c
 TARGET := skyvim
 BUILD_DIR := build
 
@@ -30,6 +30,7 @@ PARSER_CFLAGS ?= -std=c11 -O2
 EDITOR_OBJ := $(BUILD_DIR)/$(notdir $(SOURCE:.c=.o))
 PARSER_OBJ := $(BUILD_DIR)/tree-sitter-c-parser.o
 OBJECTS := $(EDITOR_OBJ) $(PARSER_OBJ)
+CONFIG_STAMP := $(BUILD_DIR)/config.stamp
 
 # macOS 原生电池接口需要链接系统框架；Linux 使用 sysfs，不需要额外框架。
 UNAME_S := $(shell uname -s)
@@ -41,7 +42,7 @@ endif
 
 # 默认目标：构建编辑器。
 .DEFAULT_GOAL := all
-.PHONY: all check-deps clean distclean
+.PHONY: all check-deps clean distclean FORCE
 all: $(TARGET)
 
 # 检查核心库是否安装，并确保其支持 ABI 15 的 C grammar。
@@ -70,16 +71,23 @@ $(PARSER_SRC): | check-deps
 $(BUILD_DIR):
 	@mkdir -p "$@"
 
+# 构建配置发生变化时更新标记；内容未变时不修改时间戳，保留增量编译。
+# SOURCE 切换后即使旧目标文件较早生成，也会重新编译和链接。
+FORCE:
+$(CONFIG_STAMP): FORCE | $(BUILD_DIR) check-deps
+	@printf '%s\n' "$(SOURCE)" "$(CC)" "$(CPPFLAGS)" "$(CFLAGS)" "$(PARSER_CFLAGS)" "$(TS_CFLAGS)" "$(TS_LIBS)" "$(PLATFORM_LIBS)" "$(LDFLAGS)" "$(LDLIBS)" > "$@.tmp"
+	@cmp -s "$@.tmp" "$@" && $(RM) "$@.tmp" || mv "$@.tmp" "$@"
+
 # 编译编辑器主体，同时生成头文件依赖信息。
-$(EDITOR_OBJ): $(SOURCE) | $(BUILD_DIR) check-deps
+$(EDITOR_OBJ): $(SOURCE) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) -MMD -MP -c "$<" -o "$@"
 
 # 编译上游生成的 C 解析器，不要求安装 tree-sitter CLI。
-$(PARSER_OBJ): $(PARSER_SRC) | $(BUILD_DIR) check-deps
+$(PARSER_OBJ): $(PARSER_SRC) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
 	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(GRAMMAR_DIR)/src" -MMD -MP -c "$<" -o "$@"
 
 # 链接编辑器、C grammar、Tree-sitter 核心库及平台相关系统框架。
-$(TARGET): $(OBJECTS)
+$(TARGET): $(OBJECTS) $(CONFIG_STAMP)
 	$(CC) $(LDFLAGS) $(OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
 
 # 删除编译产物，但保留已经下载的 grammar，便于离线重新编译。
