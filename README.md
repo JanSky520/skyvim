@@ -1,339 +1,458 @@
 # SkyVim
 
-**一个使用纯 C 语言编写的、受 Vim 启发的轻量级终端文本编辑器。**
+**English** | [简体中文](README.zh-CN.md)
 
-SkyVim 是一个面向 macOS 和 Linux 终端环境的个人开源编辑器项目。它以 Vim 的模态编辑思想为基础，结合 Tree-sitter 语法解析、UTF-8 中文编辑以及 Catppuccin Mocha 配色，探索如何从底层构建一个简洁、易于理解且可持续扩展的文本编辑器。
+> A lightweight Vim-inspired terminal text and hex editor, written in C.
 
-项目不依赖 ncurses 或图形界面框架，而是通过 POSIX `termios`、ANSI/VT 终端控制序列直接实现输入处理与界面绘制。源码采用 C 语言编写，并附有详细的逐行中文注释，方便学习终端编程、文本缓冲区管理、Unicode 字符处理和编辑器内部原理。
+![Language](https://img.shields.io/badge/language-C17-89b4fa?style=flat-square)
+![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-a6e3a1?style=flat-square)
+![Syntax](https://img.shields.io/badge/syntax-Tree--sitter-cba6f7?style=flat-square)
+![Theme](https://img.shields.io/badge/theme-Catppuccin%20Mocha-f5c2e7?style=flat-square)
 
-> 当前版本：**0.0.1**。项目仍处于早期开发阶段，暂不以完整兼容 Vim 为目标。
+SkyVim combines modal text editing, UTF-8 support, Tree-sitter syntax highlighting and an integrated binary editor in a single terminal application. Its C17 core uses POSIX `termios` and ANSI/VT escape sequences directly, without ncurses or a GUI framework. The source code uses camelCase function names, four-space indentation and detailed Chinese comments, making it useful for learning how editors work internally.
 
-## 目录
+SkyVim is under active development. It is inspired by Vim, not a drop-in Vim replacement.
 
-- [当前功能](#当前功能)
-- [安装与编译](#安装与编译)
-- [使用方法](#使用方法)
-- [系统架构](#系统架构)
-- [实现特点](#实现特点)
-- [当前限制](#当前限制)
-- [未来开发计划](#未来开发计划)
-- [参与贡献](#参与贡献)
-- [致谢](#致谢)
+## Contents
 
-## 当前功能
+- [Features](#features)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Modes and keybindings](#modes-and-keybindings)
+- [Commands](#commands)
+- [Text editing and search](#text-editing-and-search)
+- [Hex editor](#hex-editor)
+- [Status bar and appearance](#status-bar-and-appearance)
+- [Architecture and file safety](#architecture-and-file-safety)
+- [Development and testing](#development-and-testing)
+- [Limitations and roadmap](#limitations-and-roadmap)
+- [Contributing and credits](#contributing-and-credits)
 
-| 模块 | 已实现功能 |
-| :--- | :--- |
-| 模态编辑 | Normal、Insert、Command 三种模式，按 `i`、`Esc`、`:` 切换 |
-| 基础编辑 | 字符插入、删除、换行、行合并、Tab、方向键移动、翻页 |
-| 文件管理 | 打开已有文件、新建文件、保存文件、修改状态提示 |
-| 命令系统 | `:write`、`:quit`，支持 Tab 前缀补全及候选循环 |
-| 组合键 | 普通模式下使用 Space 作为 Leader Key，支持 `Space w`、`Space q` |
-| 中文支持 | UTF-8 输入、显示、保存，宽字符定位及基础组合字符处理 |
-| 语法高亮 | Tree-sitter C 语言高亮，自动识别 `.c`、`.h` 文件 |
-| 鼠标操作 | 左键点击定位、滚轮上下滚动 |
-| 终端适配 | 动态窗口尺寸检测、备用屏幕、退出时恢复终端状态 |
-| 界面主题 | Catppuccin Mocha、24-bit True Color、分区状态栏 |
-| 光标样式 | 普通模式使用 Block，插入及命令模式使用 Bar |
-| 状态栏 | 模式、文件名、修改状态、语法高亮状态、行列、文本编码、电池电量、本地时间 |
-| 性能优化 | 单行滚动、局部重绘、同步输出、输入事件合并、输出缓冲区复用、按需刷新 |
+## Features
 
-### 界面布局
+| Area | Implemented features |
+| --- | --- |
+| Modal editing | NORMAL, INSERT, COMMAND, SEARCH; HEX navigation, editing and search |
+| Text editing | UTF-8 input and display, insert/append, single-character deletion, newline, line merging, tabs, paging |
+| Code editing | Tree-sitter C highlighting (`.c`, `.h`), incremental tree reuse, six-color rainbow brackets, automatic bracket/quote pairing |
+| Search | Live, case-sensitive literal search, highlighted matches, wraparound next/previous navigation |
+| Binary editing | Automatic binary detection, raw-byte viewing, overwrite, append and delete, text/HEX switching |
+| Binary search | `/` hex-byte patterns and `//` UTF-8 text patterns, cross-row and overlapping matches |
+| HEX display | Fixed ADDRESS / column / ASCII header, active column and row highlighting, synchronized byte and ASCII selection |
+| File management | Open/create files, atomic save, external-change checks, metadata preservation, unsaved-change protection |
+| Interface | Catppuccin Mocha true color, mode-specific cursors, current-line background, dynamic terminal resizing |
+| Status bar | File-type Nerd Fonts icons, modified/new flags, position, encoding, live file size, battery, power and dynamic clock |
+| Input and rendering | Mouse click, wheel, bracketed paste, batched input, partial text redraw, synchronized output |
+| Platforms | macOS (IOKit/CoreFoundation) and Linux (sysfs), C17/POSIX core |
 
-以下是终端界面的文字示意（不是实机截图）：
+### Interface preview
+
+The following are illustrative terminal layouts, not screenshots. Nerd Fonts glyphs and colors are omitted in the plain-text examples.
 
 ```text
 #include <stdio.h>
 
-// 你好，SkyVim！
 int main(void) {
-    printf("Hello, World!\n");
+    printf("Hello, SkyVim!\n");
     return 0;
 }
 ~
-~
-~
- NORMAL  main.c  C:TS                         5:5  UTF-8  BAT 86%  12:30:00
- :write
+ SEARCH  main.c                         4:5  ASCII  85 B  86%  5.42  15:02:08
+ /printf
 ```
 
-正常启动时，底部消息栏保持空白；进入命令模式后，该区域用于输入命令。状态栏中的电量和时间为示例值。
+```text
+ADDRESS   00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F |ASCII
+00000000  48 65 6C 6C 6F 00 FF 01 02 03 04 05 06 07 08 09 |Hello...........|
+00000010  55 AA --                                        |..              |
 
-## 安装与编译
+ HEX  sample.bin                     0x10/12  HEX  18 B  86%  5.42  15:02:08
+```
 
-### 环境要求
+## Installation
 
-- 支持 POSIX 终端接口的 macOS 或 Linux 系统；
-- 支持 C17 的 Clang 或 GCC 编译器；
-- Tree-sitter C 运行时库和 C 语言 Grammar；
-- `pkg-config`（或兼容的 `pkgconf`）；
-- Git，以及支持 UTF-8 的终端和字体。
+### Requirements
 
-建议使用 [Kitty](https://github.com/kovidgoyal/kitty) 等支持真彩色、SGR 鼠标协议及同步输出的现代终端，以获得更好的显示效果。SkyVim 本身不直接调用 GPU；图形渲染由终端模拟器负责。
+- macOS or Linux, a POSIX terminal, and a working UTF-8 locale.
+- Clang or GCC with C17 support, GNU Make, Git, and `pkg-config` or `pkgconf`.
+- Tree-sitter core library **0.25.0 or newer**, compatible with grammar ABI 15.
+- A true-color terminal (Kitty recommended) and a Nerd Fonts 3.x Mono font for icons.
 
-### 1. 安装依赖（macOS）
+### macOS
 
-```bash
+Install the command-line tools if needed, then install dependencies with Homebrew:
+
+```sh
+xcode-select --install
 brew install tree-sitter pkgconf
 ```
 
-### 2. 获取 C 语言 Grammar
+### Linux
 
-在 SkyVim 项目根目录中执行：
+Install the compiler, GNU Make, Git, pkg-config and Tree-sitter development library using your distribution's package manager. For example, on Debian/Ubuntu:
 
-```bash
-mkdir -p grammars
-
-git clone --depth 1 --branch v0.24.1 \
-    https://github.com/tree-sitter/tree-sitter-c.git \
-    grammars/tree-sitter-c
+```sh
+sudo apt update
+sudo apt install clang make git pkg-config libtree-sitter-dev
+pkg-config --modversion tree-sitter
 ```
 
-C 语言高亮 Query 已内置于编辑器源码，不需要额外安装 `highlights.scm`。Grammar 和运行时库须满足 ABI 兼容性要求。
+Distribution packages may be older than required. If the reported version is below 0.25.0, install a compatible Tree-sitter runtime from upstream. The included Linux CI configuration builds the pinned v0.25.10 runtime:
 
-### 3. 编译
-
-以下命令以当前开发源码 `skyvim_status.c` 为例。如果在仓库中将其重命名为 `skyvim.c`，请相应修改编译命令。
-
-**macOS：**
-
-```bash
-clang -std=c17 -Wall -Wextra \
-    skyvim_status.c \
-    grammars/tree-sitter-c/src/parser.c \
-    -Igrammars/tree-sitter-c/src \
-    $(pkg-config --cflags --libs tree-sitter) \
-    -framework IOKit \
-    -framework CoreFoundation \
-    -o skyvim
+```sh
+git clone --depth 1 --branch v0.25.10 https://github.com/tree-sitter/tree-sitter.git
+make -C tree-sitter -j2
+sudo make -C tree-sitter install PREFIX=/usr/local
+sudo ldconfig
+pkg-config --modversion tree-sitter
 ```
 
-**Linux：**（先通过发行版包管理器安装 Tree-sitter 开发库、C 编译器及 `pkg-config`。）
+Run these runtime-installation commands outside the SkyVim project directory. If pkg-config cannot locate the installed library, check its search path.
 
-```bash
-cc -std=c17 -Wall -Wextra \
-    skyvim_status.c \
-    grammars/tree-sitter-c/src/parser.c \
-    -Igrammars/tree-sitter-c/src \
-    $(pkg-config --cflags --libs tree-sitter) \
-    -o skyvim
-```
+### Build SkyVim
 
-macOS 使用 IOKit 和 CoreFoundation 获取电池信息；Linux 使用 sysfs 电源设备接口。没有电池或无法读取时显示 `BAT --`。
+Download or clone the SkyVim repository, enter its root directory (containing `skyvim.c` and `Makefile`), and run:
 
-## 使用方法
-
-打开已有文件：
-
-```bash
+```sh
+make -j4
 ./skyvim main.c
 ```
 
-打开不存在的文件名即可开始编辑新文件：
+The supplied Makefile downloads `tree-sitter-c` **v0.24.1** on the first build and reuses it thereafter. The highlighting query is embedded in the C source; the Tree-sitter CLI is not required. macOS links IOKit and CoreFoundation automatically; Linux uses sysfs.
 
-```bash
-./skyvim notes.txt
+| Build command | Purpose |
+| --- | --- |
+| `make` | Build `skyvim` |
+| `make CC=gcc` | Select GCC |
+| `make SOURCE=another.c` | Build a different source file |
+| `make clean` | Remove executable and build objects, keep grammar |
+| `make distclean` | Also remove downloaded grammar; next build downloads it again |
+
+Optional installation into a user-owned directory on your PATH:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 skyvim "$HOME/.local/bin/skyvim"
 ```
 
-新文件在首次保存时才会实际创建，父目录需要提前存在。
+Add `~/.local/bin` to your shell's PATH if necessary. No system-wide installation is required.
 
-### 编辑模式
+### Nerd Fonts (optional)
 
-| 模式 | 进入方式 | 光标 | 行为 |
-| :--- | :--- | :--- | :--- |
-| NORMAL | 启动程序或按 `Esc` | Block | 导航、保存、退出，不直接修改正文 |
-| INSERT | 普通模式按 `i` | Bar | 输入、删除、换行及编辑文本 |
-| COMMAND | 普通模式按 `:` | Bar（命令栏） | 输入命令，回车执行，Esc 取消 |
+For example, on macOS:
 
-### 快捷键
+```sh
+brew install --cask font-jetbrains-mono-nerd-font
+```
 
-| 按键 | 功能 | 适用模式 |
-| :--- | :--- | :--- |
-| `i` | 进入插入模式 | Normal |
-| `Esc` | 返回普通模式或取消命令、前缀键 | 各模式 |
-| `:` | 进入命令模式 | Normal |
-| `Space` → `w` | 保存文件 | Normal |
-| `Space` → `q` | 退出编辑器 | Normal |
-| `Ctrl-H` | 显示操作帮助 | Normal / Insert |
-| 方向键 | 移动光标 | Normal / Insert |
-| `Page Up` / `Page Down` | 向上 / 向下翻页 | Normal / Insert |
-| 鼠标左键 | 定位光标 | Normal / Insert |
-| 鼠标滚轮 | 上下滚动 | Normal / Insert |
-| `Backspace` / `Delete` | 向后 / 向前删除 | Insert |
-| `Enter` / `Tab` | 换行 / 插入制表符 | Insert |
-| `Tab` | 补全命令 | Command |
-| `Backspace` | 删除命令末尾字符 | Command |
-| `Enter` | 执行命令 | Command |
+Select `JetBrainsMono Nerd Font Mono` in your terminal. For Kitty, the corresponding `kitty.conf` setting is:
 
-### 内置命令
+```conf
+font_family JetBrainsMono Nerd Font Mono
+```
 
-| 命令 | 说明 |
-| :--- | :--- |
-| `:write` | 将缓冲区内容保存到磁盘 |
-| `:quit` | 退出编辑器 |
+See [Nerd Fonts](https://www.nerdfonts.com/) for other platforms and fonts. Icons can be disabled at build time; see [Status bar and appearance](#status-bar-and-appearance).
 
-例如，在普通模式输入 `:wr` 后按 Tab，即可补全为 `:write`；空命令下连续按 Tab，可在 `write` 和 `quit` 之间循环选择。补全不会直接执行命令，仍需按 Enter 确认。
+## Quick start
 
-> **注意：** 当前 `:quit` 和 `Space q` 会直接退出，尚未实现未保存内容的退出保护，请先保存重要修改。`Ctrl-S`、`Ctrl-C` 已不再作为保存或退出快捷键。
+SkyVim expects exactly one file path:
 
-## 系统架构
+```sh
+./skyvim main.c       # Existing source file
+./skyvim notes.txt    # Existing or new text file
+./skyvim boot.bin     # Binary file, opens in HEX
+./skyvim "my notes.txt"
+```
 
-SkyVim 目前采用**单文件、逻辑模块化、单线程事件循环**架构。各功能以独立函数组织在同一个 C 源文件中，便于阅读、调试和学习；暂未拆分为多个独立编译单元。
+A nonexistent file opens an empty buffer; its parent directory must exist. The file is created on the first successful save.
+
+**Text workflow:** press `i`, enter text, press `Esc`, then press `Space` followed by `w` to save. Press `Space` followed by `q` to quit safely.
+
+**Binary workflow:** open `boot.bin`, move with arrow keys, press `i`, type two hex digits, press `Esc`, and save. To inspect a text file's bytes, enter `:hex` in NORMAL mode; use `:text` to return when the bytes are valid for text editing.
+
+## Modes and keybindings
+
+Keys are case-sensitive. `Space w` means press Space and then lowercase `w`, not a simultaneous chord. `Esc` cancels a prompt or returns from editing to navigation.
+
+| Mode | Enter | Purpose |
+| --- | --- | --- |
+| NORMAL | Open text / Esc | Navigate and execute editing shortcuts |
+| INSERT | `i` or `a` in NORMAL | Insert and edit text |
+| COMMAND | `:` in NORMAL or HEX | Execute commands in the bottom prompt |
+| SEARCH | `/` in NORMAL | Live text search |
+| HEX | Open binary / `:hex` | Navigate raw bytes |
+| HEX EDIT | `i` in HEX | Overwrite or append bytes |
+| HEX SEARCH | `/` in HEX | Live binary search |
+
+### NORMAL
+
+| Key | Action |
+| --- | --- |
+| `i` | Insert before the current character |
+| `a` | Append after the current character, without crossing the line end |
+| `x` | Delete one character/editing unit under the cursor; never joins lines |
+| `:` | Open command prompt |
+| `/` | Start live text search |
+| `n` / `N` | Next / previous match, wrapping around |
+| `Space w` | Save |
+| `Space q` | Quit safely (refuses unsaved edits) |
+| `Esc` | Cancel pending prefix / remain in NORMAL |
+| Arrow keys | Move cursor |
+| PageUp / PageDown | Page through the file |
+| Left mouse click | Position cursor |
+| Mouse wheel | Scroll, keeping cursor within visible rows |
+
+### INSERT
+
+| Key | Action |
+| --- | --- |
+| Printable text | Insert UTF-8 text |
+| Enter | Insert a newline |
+| Tab | Insert a tab (display tab stop: 4 columns) |
+| Backspace | Delete previous editing unit; can join lines |
+| Delete | Delete next editing unit or newline |
+| Arrow keys | Move cursor |
+| PageUp / PageDown | Page up/down |
+| Left click / wheel | Position cursor / scroll |
+| Terminal paste | Insert text without triggering automatic pairing |
+| Esc | Return to NORMAL |
+
+### COMMAND
+
+| Key | Action |
+| --- | --- |
+| Printable ASCII | Enter command name |
+| Tab | Complete a unique prefix or cycle candidates |
+| Backspace | Remove the last character |
+| Enter | Execute |
+| Esc | Cancel |
+
+### SEARCH and HEX SEARCH
+
+| Key | Action |
+| --- | --- |
+| Printable query text / paste | Update the query and live match highlighting |
+| Backspace | Delete the last UTF-8 editing unit |
+| Enter | Confirm, retain highlighting and return to navigation |
+| Esc | Cancel, restore previous query and position |
+
+After confirming, press `n` or `N` in NORMAL/HEX to navigate matches.
+
+### HEX navigation
+
+| Key | Action |
+| --- | --- |
+| `i` | Enter HEX EDIT |
+| `x` / Delete | Delete current byte; shift remaining bytes left |
+| `:` | Open command prompt |
+| `/` | Search hexadecimal bytes; type another `/` to search text |
+| `n` / `N` | Next / previous match |
+| `Space w` / `Space q` | Save / safe quit |
+| Left / Right | Move one byte |
+| Up / Down | Move one display row |
+| PageUp / PageDown | Move one data viewport |
+| Left click | Select byte in HEX or ASCII area |
+| Mouse wheel | Scroll data, keeping selection visible |
+| Esc | Cancel pending input / remain in HEX |
+
+### HEX EDIT
+
+| Key | Action |
+| --- | --- |
+| `0–9`, `A–F`, `a–f` | Enter a hex digit; two digits commit one byte |
+| Backspace | Cancel pending first digit |
+| Esc | Return to HEX, cancel pending digit |
+| `:` | Cancel pending digit and open command prompt |
+| Arrow keys, paging, mouse | Navigate, cancel pending digit |
+
+Unlisted bindings are not implemented. `Ctrl+h`, `Ctrl+s`, `Ctrl+c`, HEX `?`, `I`, `h/j/k/l`, `g/G` and the HEX navigation `a` shortcut are not supported. Backspace must send DEL (`0x7F`), not BS (`0x08`). There is no persistent key-help message in the bottom bar.
+
+## Commands
+
+Press `:` in NORMAL or HEX and Enter after typing the command.
+
+| Command | Description |
+| --- | --- |
+| `:write` | Save current text or raw bytes |
+| `:quit` | Quit only if no unsaved changes remain |
+| `:quit!` | Discard unsaved changes and quit |
+| `:hex` | Switch to HEX view without saving |
+| `:text` | Return to text view if the bytes are suitable UTF-8 text |
+
+Tab completion covers `write`, `quit`, `hex`, and `text`. For example, type `:wr` and press Tab, then Enter. `:quit!` must be entered explicitly. Commands do not accept arguments, and Vim aliases such as `:w`, `:q` and `:wq` are not implemented.
+
+## Text editing and search
+
+SkyVim stores original UTF-8 bytes separately from their display widths. Chinese characters and basic combining-character sequences are handled as editing units. Original tabs, LF/CRLF line endings and the presence or absence of a final newline are retained when saving unmodified portions of the file. Newly inserted line endings use the first existing LF/CRLF style, or LF by default.
+
+### Syntax highlighting and pairing
+
+- Tree-sitter highlighting and six-color rainbow brackets are currently available for `.c` and `.h` files. Rainbow bracket matching uses syntax captures so quoted strings and comments do not affect normal bracket nesting.
+- The parser reuses an edited previous syntax tree; highlighting caches and source serialization are still rebuilt after edits. Highlighting is disabled beyond the 4 MiB syntax-processing limit.
+- In INSERT, typing `(`, `[`, `{`, `'` or `"` inserts its partner and leaves the cursor inside. Typing a matching quote already at the cursor skips it; escaped quotes are inserted without pairing.
+- Automatic pairing is disabled for bracketed paste. Right-bracket skipping and pair deletion are not implemented.
+
+### Live search
+
+In NORMAL, type `/main` to search for `main`. All visible matches are highlighted in yellow and the current match in peach. Enter confirms; `n` and `N` cycle matches. Esc restores the prior search and cursor position. Text search is literal, case-sensitive, UTF-8 aware and limited to individual lines (no regex or cross-line queries). Query length is limited to 255 bytes.
+
+## Hex editor
+
+### Opening and switching views
+
+Binary extensions such as `.bin`, `.img`, `.iso`, `.rom`, `.elf`, `.exe`, `.com`, `.o`, `.so`, `.dylib`, `.wasm`, `.zip`, `.png` and `.pdf` open in HEX automatically. Files containing NUL, invalid UTF-8 or unsupported control characters also open in HEX. This is heuristic detection, not file-format parsing. `:hex` converts the current text buffer to raw bytes; `:text` only succeeds when the bytes and line lengths are suitable for text editing. Switching views does not save the file.
+
+### Layout
+
+- Fixed first row: `ADDRESS`, byte columns `00–0F`, and `ASCII` when space allows.
+- The current column header, active data row and selected byte follow keyboard, mouse, search and scroll operations.
+- A wide terminal displays 16 bytes per row; narrower layouts use 8, 4 or 1. The address and ASCII areas are hidden when necessary. At least four terminal rows are required in HEX.
+- Addresses are zero-based hexadecimal offsets. The ASCII area previews printable ASCII and displays other bytes as dots. The `--` cell marks the end-of-file append position, not an actual byte.
+- Navigation uses a software-highlighted two-digit byte instead of a terminal block cursor; HEX EDIT uses a bar cursor.
+
+### Editing raw bytes
+
+1. Select a byte with arrow keys or a mouse click.
+2. Press `i` and type two hex digits, for example `FF`.
+3. A completed byte overwrites the selected byte and advances the cursor. At EOF, it appends a byte. A single digit is only a preview; Esc or Backspace cancels it.
+4. Press Esc to return to navigation. Use `x` or Delete to remove a byte (file length decreases).
+5. Save using `:write` or `Space w`.
+
+HEX is raw-byte editing: it preserves NUL and arbitrary byte values. It does not disassemble or understand the semantics of a binary format. ASCII is preview-only; arbitrary-position insertion and HEX paste are not currently available.
+
+### Binary search
+
+| Query | Meaning |
+| --- | --- |
+| `/55 AA` or `/55AA` | Two exact bytes, case-insensitive hex notation |
+| `/00 FF 00` | Sequence containing NUL and FF |
+| `/7F 45 4C 46` | ELF magic bytes |
+| `//Hello` | Literal ASCII/UTF-8 bytes |
+| `//你好` | Literal UTF-8 bytes |
+| `///path` | Literal text beginning with a slash |
+
+Spaces are allowed between complete hex bytes, not between nibbles. Incomplete or invalid hex input does not match. Text queries are case-sensitive. Search supports cross-display-row and overlapping matches; both HEX and ASCII areas are highlighted. Press Enter and use `n`/`N` to navigate, or Esc to cancel. A double-slash query allows up to 254 bytes of actual text; total query storage is 255 bytes. No wildcards, regex, or replacement commands are implemented.
+
+**Example: safely inspect a boot sector.** Open a backup copy of `boot.bin`, search `/55 AA`, confirm, and inspect the offset. A standard 512-byte MBR signature is at offsets `0x1FE–0x1FF`; the same bytes can occur elsewhere, so check the offset before editing. Back up important binaries before changes.
+
+## Status bar and appearance
+
+| Field | Description |
+| --- | --- |
+| Mode | NORMAL, INSERT, COMMAND, SEARCH, HEX, HEX EDIT, HEX SEARCH |
+| File icon/name | Nerd Fonts icon based on extension or special basename; generic fallback |
+| Flags | `[new]`, `[modified]` when applicable |
+| Position | Text: 1-based line/display column. HEX: `0xOFFSET/LENGTH` (both hexadecimal) |
+| Encoding | ASCII, UTF-8, UTF-8 BOM, Invalid UTF-8, or HEX |
+| Size | Current buffer size in B, KiB, MiB, GiB, etc.; includes unsaved changes |
+| Battery | Dynamic level/charging icons and percentage |
+| Power | Battery-side watts, shown without sign or unit; red for discharge, green for charge, gray for zero/unknown; `--` unavailable, `?` suffix if direction unknown |
+| Clock | Local `HH:MM:SS` with a 12-step outline clock icon that changes hourly |
+
+The status bar hides whole fields as space runs out. Power and battery are sampled every second; hardware/OS updates may occur less often. Battery power is not total system consumption while plugged in. No elevated privileges are required for the intended battery interfaces.
+
+Catppuccin Mocha is the built-in theme: Base `#1e1e2e`, Surface0 `#313244` for current row/header, Mauve `#cba6f7`, Blue `#89b4fa`, Green `#a6e3a1`, Red `#f38ba8`, Yellow `#f9e2af`, Peach `#fab387`. File icons cover many popular languages and formats; **an icon does not imply syntax-highlighting support**.
+
+Compile-time icon options (all enabled by default):
+
+| Macro | Purpose |
+| --- | --- |
+| `NERD_FILE_ICONS` | File-type icons |
+| `NERD_BATTERY_ICONS` | Battery icons |
+| `NERD_STATUS_ICONS` | Power and clock icons |
+| `NERD_FILE_ICON_WIDTH` | File glyph columns (1 or 2) |
+| `NERD_BATTERY_ICON_WIDTH` | Battery glyph columns (1 or 2) |
+| `NERD_STATUS_ICON_WIDTH` | Power/clock glyph columns (1 or 2) |
+
+For a font without Nerd Fonts symbols:
+
+```sh
+make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_BATTERY_ICONS=0 -DNERD_STATUS_ICONS=0'
+```
+
+For a two-column glyph configuration:
+
+```sh
+make CPPFLAGS='-DNERD_BATTERY_ICON_WIDTH=2 -DNERD_FILE_ICON_WIDTH=2 -DNERD_STATUS_ICON_WIDTH=2'
+```
+
+## Architecture and file safety
 
 ```mermaid
 flowchart TD
-    A[终端键盘 / 鼠标输入] --> B[输入读取与协议解析]
-    B --> C[模态编辑与命令分派]
-    C --> D[文本缓冲区与光标]
-    C --> E[文件读写模块]
-    E <--> D
-    D --> F[UTF-8 字符与列宽处理]
-    D --> G[Tree-sitter 语法解析]
-    F --> H[终端渲染模块]
+    A[Terminal input: termios / poll] --> B[Mode and input dispatcher]
+    B --> C[UTF-8 row buffer]
+    B --> D[Raw byte buffer]
+    C --> E[Tree-sitter and rainbow brackets]
+    C --> F[Text search]
+    D --> G[Byte search]
+    E --> H[ANSI terminal renderer]
+    F --> H
     G --> H
-    D --> H
-    I[系统状态: 电量 / 时间 / 编码] --> H
-    J[窗口尺寸检测与帧调度] --> H
-    H --> K[ANSI 输出缓冲区]
-    K --> L[终端模拟器]
+    C --> I[Shared safe-save routine]
+    D --> I
+    J[Battery, clock and buffer size] --> H
+    I --> K[Regular file on disk]
 ```
 
-### 逻辑模块
+The text model separates byte offsets from display columns; HEX uses a length-tracked byte buffer. Both share a safe-save routine. It writes a temporary file in the destination directory, syncs it and publishes it atomically; new files are created without overwriting a competing creation. It checks the original file snapshot for external changes and attempts to retain ownership, permissions, extended attributes and ACL data. Multiple-hard-link files are refused for saving; directories and devices are not supported. A failed pre-publication save keeps edits in memory. Directory synchronization problems after publication can produce a warning. Race windows cannot be eliminated completely; keep backups.
 
-| 模块 | 职责 | 代表函数 |
-| :--- | :--- | :--- |
-| Terminal | Raw Mode、备用屏幕、鼠标协议、窗口大小与终端恢复 | `enableRawMode()`、`disableRawMode()`、`editorUpdateWindowSize()` |
-| Input | 输入缓冲、ESC/CSI/SGR 解析、Unicode 按键、模式分派 | `editorReadKey()`、`editorReadTerminalKey()`、`editorProcessKeypress()` |
-| UTF-8 | 字节解码、编码、宽度计算与编辑单元划分 | `utf8Decode()`、`utf8Encode()`、`utf8Width()`、`utf8Unit()` |
-| Buffer | 行数组、字符插删、拆分及合并、渲染缓存 | `editorInsertRow()`、`editorUpdateRow()`、`editorInsertNewline()` |
-| File | 文件加载、新建、临时文件安全保存 | `editorOpen()`、`editorNewFilePath()`、`editorSave()` |
-| Syntax | C Grammar、Query、高亮分类及字节范围映射 | `editorInitTreeSitter()`、`editorUpdateSyntax()`、`editorSyntaxPaint()` |
-| Command | 命令缓冲区、执行、Tab 补全 | `editorExecuteCommand()`、`editorCompleteCommand()` |
-| Render | Mocha 配色、滚动区域、局部刷新、光标和状态栏 | `editorDrawRow()`、`editorDrawScroll()`、`editorRefreshScreen()` |
-| System Status | 电量、时间和缓冲区编码分类 | `editorBatteryPercent()`、`editorUpdateSystemStatus()`、`editorEncodingName()` |
+The event loop batches input and uses a roughly 16 ms frame interval, skips redundant idle draws, and reuses rendering buffers. Text scrolling uses partial redraws and terminal scroll regions; HEX redraws its visible data when needed. Alternate-screen mode, terminal settings and theme restoration are managed on exit, including handled SIGTERM/SIGINT/SIGHUP signals. SIGKILL cannot be handled.
 
-### 核心数据结构
+## Development and testing
 
-| 结构体 | 设计用途 |
-| :--- | :--- |
-| `editorConfig` | 全局编辑器状态：行数组、光标、视图偏移、文件属性、编辑模式、命令缓冲区与系统状态缓存 |
-| `erow` | 单行文本：原始字节 `chars`、渲染缓存 `render`、高亮数组 `hl`、行尾换行类型与编码分类 |
-| `abuf` | 终端输出缓冲区：数据指针、已使用长度及容量，减少重复内存分配和写入调用 |
-
-光标的三个位置变量相互独立：`cx` 为原始行中的字节偏移，`cy` 为文件行号，`rx` 为终端显示列位置。这是支持中文宽字符、Tab 对齐和 Tree-sitter 字节范围映射的基础。
-
-### 主事件循环
-
-```mermaid
-flowchart TD
-    A[初始化终端与 UTF-8 locale] --> B[打开文件并初始化语法高亮]
-    B --> C[首次绘制]
-    C --> D[poll 等待输入或刷新期限]
-    D --> E[检测窗口尺寸]
-    E --> F[批量读取及处理输入事件]
-    F --> G{达到刷新期限?}
-    G -- 否 --> D
-    G -- 是 --> H[更新必要的语法与状态缓存]
-    H --> I{画面发生变化?}
-    I -- 否 --> D
-    I -- 是 --> J[局部或完整绘制并提交输出]
-    J --> D
+```text
+SkyVim/
+├── skyvim.c                  # C17 editor core
+├── Makefile                  # Build and pinned grammar download
+├── README.md                 # English (default)
+├── README.zh-CN.md           # Simplified Chinese
+├── HEX-README.md             # Optional existing HEX notes
+├── .gitignore
+├── .github/workflows/ci.yml  # macOS and Linux build/test matrix
+├── tests/smoke.py            # Python 3 pseudo-terminal regression tests
+├── grammars/                # Downloaded on first build
+└── build/                   # Generated build objects
 ```
 
-## 实现特点
+Run the included tests from the repository root after building:
 
-### UTF-8 与原始文本分离
+```sh
+make CC=clang CFLAGS='-std=c17 -O2 -Wall -Wextra -Wpedantic -Werror'
+python3 tests/smoke.py
+```
 
-原始字节、显示宽度和高亮信息分别管理。编辑、保存使用原始文本，而绘制时根据字符宽度处理 Tab、中文宽字符和窗口边界。非法 UTF-8 字节采用安全的替代显示，不主动转码原文件。
+Optional sanitizer build:
 
-状态栏可以区分 `ASCII`、`UTF-8`、`UTF-8 BOM` 和 `Invalid UTF-8`；ASCII 是 UTF-8 的兼容子集，这些标签反映缓冲区字节特征，而不是对任意编码的自动识别。
+```sh
+make clean
+make CC=clang CFLAGS='-std=c17 -O1 -g -Wall -Wextra -fsanitize=address,undefined' LDFLAGS='-fsanitize=address,undefined'
+python3 tests/smoke.py
+```
 
-### Tree-sitter 语法高亮
+The supplied GitHub Actions workflow is configured for macOS and Ubuntu builds with real Tree-sitter dependencies and smoke tests. A workflow configuration is not proof of a passing run; check the repository's Actions tab. This README describes the HEX-header source snapshot and does not claim new cross-platform test results.
 
-使用 Tree-sitter C API 与内置 Query 查询规则，识别关键字、类型、函数、注释、字符串、数字、运算符、宏及结构体成员等语法成分，并映射到 Mocha 真彩色。
+## Limitations and roadmap
 
-当前在文本发生变化时重新解析全文，滚动及光标移动复用高亮缓存。超过 4 MiB 的文本暂停高亮，以限制全文解析成本；其他文件仍可普通编辑。
+Current limitations: one file/buffer per process; entire file loaded into memory (not intended for multi-GB images); C-only syntax highlighting; basic rather than complete Unicode grapheme handling; no automatic GBK/UTF-16 conversion; literal full-file search may be slow on large inputs; terminal-cell scrolling rather than pixel scrolling. Real terminal/font behavior and macOS/Linux integration need continued validation.
 
-### 文件保存
+Possible future work (not implemented):
 
-将原始文本写入目标目录内的临时文件，在写入及 `fsync()` 成功后替换已有文件；首次保存新文件时避免覆盖其他程序已经创建的同名文件。保存时保留原始 Tab、LF/CRLF 及末尾换行信息，并尽可能保留已有文件的所有者、所属组和权限位。语法高亮与主题控制序列不会写入正文。
+- [ ] Undo/redo for text and binary edits
+- [ ] Visual selection, copy/paste and line operations
+- [ ] HEX offset jump, ASCII editing, data inspector and modified-byte highlighting
+- [ ] Wildcard search, search/replace and clear-search command
+- [ ] Large-file paging or memory mapping, checksums, file comparison
+- [ ] More Tree-sitter grammars, auto-indent and improved Unicode support
+- [ ] Configuration file, customizable keys/themes, multiple buffers and splits
+- [ ] Optional LSP, Git integration, modularization and additional tests
 
-### 按需绘制与滚动优化
+## Contributing and credits
 
-- `poll()` 与单调时钟驱动事件循环，避免空闲忙等；
-- 批量合并输入事件，约 60 FPS 的刷新上限（16 ms 帧间隔）；
-- 利用终端滚动区域复用已有画面，仅补绘新露出的行；
-- 复用输出缓冲区，支持同步输出协议以减少闪烁；
-- 时钟精确到秒、电量每 30 秒查询一次，状态变化时只更新必要区域。
+Bug reports and pull requests are welcome. Include OS, terminal/font, compiler, Tree-sitter version, steps to reproduce and expected/actual behavior. Keep changes focused, preserve existing behavior and add regression tests when possible.
 
-## 当前限制
+SkyVim draws inspiration from [Vim](https://www.vim.org/), [Tree-sitter](https://github.com/tree-sitter/tree-sitter), [Tree-sitter C](https://github.com/tree-sitter/tree-sitter-c), [Catppuccin](https://github.com/catppuccin/catppuccin), [Nerd Fonts](https://www.nerdfonts.com/) and [Kitty](https://github.com/kovidgoyal/kitty).
 
-SkyVim 仍是开发中的原型。目前需要注意：
+### License
 
-- 只支持单文件、单缓冲区编辑，尚无多窗口与分屏功能；
-- 只支持 C 语言语法高亮，尚未实现增量解析；
-- 普通模式尚未实现 `hjkl`、`dd`、`yy`、`p` 等常见 Vim 命令；
-- 中文支持覆盖常规 UTF-8 编辑，但尚非完整 Unicode 字素簇分割，复杂 Emoji 的宽度或删除行为可能不一致；
-- 不自动检测或转换 GBK、UTF-16 等其他编码；
-- 滚动仍以终端字符行为单位，不是真正的像素级滚动；
-- 保存时拒绝多硬链接文件，不保证保留 ACL、扩展属性或防止外部程序并发修改导致的覆盖；
-- 退出前尚无未保存内容确认；
-- macOS 实机、真实 Tree-sitter Grammar 链接及不同终端兼容性仍需进一步验证。
-
-## 未来开发计划
-
-以下为拟议路线图，不代表这些功能已经实现，也不承诺具体发布时间。
-
-### 第一阶段：完善核心编辑能力
-
-- [ ] 未保存内容退出确认、安全强制退出与自动备份
-- [ ] Vim 风格 `hjkl` 导航、单词移动与行首行尾跳转
-- [ ] `a`、`o`、`x`、`dd`、`yy`、`p` 等编辑命令
-- [ ] 撤销与重做（Undo / Redo）
-- [ ] 搜索、替换、跳转至指定行
-- [ ] Visual 模式与鼠标拖拽选中
-- [ ] 行号、相对行号、自动缩进及括号匹配
-
-### 第二阶段：增强语法解析与代码编辑
-
-- [ ] 使用 `TSInputEdit`、`ts_tree_edit()` 实现 Tree-sitter 增量解析
-- [ ] 支持 C++、Python、Shell、Rust、JSON、Emacs Lisp 等更多语言
-- [ ] 动态加载 Grammar 及外部高亮 Query
-- [ ] 基于语法树的结构化导航、文本对象与代码折叠
-- [ ] 完善 Unicode 字素簇及复杂字符支持
-
-### 第三阶段：可配置化与工程化
-
-- [ ] 多文件缓冲区、标签页及窗口分屏
-- [ ] 命令历史、参数补全、自定义快捷键与 Leader Key
-- [ ] 配置文件与多主题切换
-- [ ] 将单文件源码按逻辑模块拆分为独立的 `.c` / `.h` 文件
-- [ ] Makefile、自动化测试、CI 与 macOS/Linux 兼容性验证
-- [ ] 优化大文件文本缓冲区和渲染性能
-
-### 长期探索
-
-- [ ] LSP 语言服务器协议：诊断、代码补全、跳转定义及悬浮文档
-- [ ] Git 状态集成、文件浏览器与项目管理
-- [ ] 探索可扩展的脚本或插件接口
-- [ ] 在保留 TUI 的前提下，探索可选的 GPU GUI 后端与像素级滚动
-
-SkyVim 的长期方向是在保持 C 语言核心简洁、可阅读的基础上，逐步发展为兼具模态编辑、现代语法解析和代码编辑能力的轻量级编辑器，而不是简单复制 Vim 的全部功能。
-
-## 参与贡献
-
-欢迎通过 GitHub Issues 提交 Bug 报告和功能建议，也欢迎通过 Pull Request 参与改进。报告问题时，建议提供操作系统、终端名称与版本、编译方式、Tree-sitter 版本及复现步骤。
-
-项目倾向于保持清晰的函数命名、4 空格缩进和中文注释。新增功能应尽量避免破坏原有编辑行为，并兼顾终端兼容性与 UTF-8 支持。
-
-## 致谢
-
-- [Vim](https://github.com/vim/vim) — 模态编辑思想。
-- [Tree-sitter](https://github.com/tree-sitter/tree-sitter) — 语法解析与 Query 接口。
-- [Tree-sitter C](https://github.com/tree-sitter/tree-sitter-c) — C 语言 Grammar。
-- [Catppuccin](https://github.com/catppuccin/catppuccin) — Mocha 配色方案。
-- [Kitty](https://github.com/kovidgoyal/kitty) — GPU 加速终端及相关终端协议。
-
-## 许可证
-
-项目许可证以仓库中正式发布的 `LICENSE` 文件为准。
+Refer to the repository's `LICENSE` file, if published, for licensing terms. This documentation does not assign a new license.
