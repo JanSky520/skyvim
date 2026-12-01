@@ -1,5 +1,5 @@
 # SkyVim 构建配置 -------------------------------------------------------------
-# 首次执行 make 时自动下载 C 语言 grammar，之后直接复用本地源码。
+# 首次执行 make 时自动下载 C 和 NASM grammar，之后直接复用本地源码。
 # 使用 macOS 或 Linux 的 GNU Make，无须安装 Tree-sitter CLI。
 
 # 编译器：默认使用 Clang，允许通过 make CC=gcc 或环境变量指定其他编译器。
@@ -14,11 +14,15 @@ SOURCE ?= skyvim.c
 TARGET := skyvim
 BUILD_DIR := build
 
-# 固定 grammar 版本，避免上游更新导致语法查询规则或 ABI 不兼容。
+# C grammar 固定版本；NASM 默认 main 分支，可指定标签或分支。
 GRAMMAR_URL := https://github.com/tree-sitter/tree-sitter-c.git
 GRAMMAR_VERSION := v0.24.1
 GRAMMAR_DIR := grammars/tree-sitter-c
 PARSER_SRC := $(GRAMMAR_DIR)/src/parser.c
+NASM_GRAMMAR_URL := https://github.com/naclsn/tree-sitter-nasm.git
+NASM_GRAMMAR_VERSION ?= main
+NASM_GRAMMAR_DIR := grammars/tree-sitter-nasm
+NASM_PARSER_SRC := $(NASM_GRAMMAR_DIR)/src/parser.c
 
 # 核心库通过 pkg-config 获取；使用延迟展开，执行 clean 时不查询依赖。
 TS_CFLAGS = $(shell $(PKG_CONFIG) --cflags tree-sitter)
@@ -29,10 +33,12 @@ CFLAGS ?= -std=c17 -O2 -Wall -Wextra
 PARSER_CFLAGS ?= -std=c11 -O2
 EDITOR_OBJ := $(BUILD_DIR)/$(notdir $(SOURCE:.c=.o))
 PARSER_OBJ := $(BUILD_DIR)/tree-sitter-c-parser.o
-OBJECTS := $(EDITOR_OBJ) $(PARSER_OBJ)
+NASM_PARSER_OBJ := $(BUILD_DIR)/tree-sitter-nasm-parser.o
+GRAMMAR_OBJECTS := $(PARSER_OBJ) $(NASM_PARSER_OBJ)
+OBJECTS := $(EDITOR_OBJ) $(GRAMMAR_OBJECTS)
 CONFIG_STAMP := $(BUILD_DIR)/config.stamp
 
-# macOS 原生电池接口需要链接系统框架；Linux 使用 sysfs，不需要额外框架。
+# macOS 原生电池接口需要链接系统框架；Linux 使用 procfs 与 sysfs，无需额外链接库。
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
 PLATFORM_LIBS := -framework IOKit -framework CoreFoundation
@@ -42,7 +48,7 @@ endif
 
 # 默认目标：构建编辑器。
 .DEFAULT_GOAL := all
-.PHONY: all check-deps clean distclean FORCE
+.PHONY: all check-deps clean distclean FORCE test-syntax
 all: $(TARGET)
 
 # 检查核心库是否安装，并确保其支持 ABI 15 的 C grammar。
@@ -67,6 +73,21 @@ $(PARSER_SRC): | check-deps
 	test -f "$$tmp/src/parser.c"; \
 	mv "$$tmp" "$(GRAMMAR_DIR)"
 
+$(NASM_PARSER_SRC): | check-deps
+	@command -v $(GIT) >/dev/null 2>&1 || { echo '缺少 Git，请先安装 Git。' >&2; exit 1; }
+	@mkdir -p "$(dir $(NASM_GRAMMAR_DIR))"
+	@set -e; \
+	if [ -e "$(NASM_GRAMMAR_DIR)" ]; then \
+	    echo 'Grammar 目录已存在但缺少 parser.c，请检查该目录。' >&2; exit 1; \
+	fi; \
+	tmp=$$(mktemp -d "$(NASM_GRAMMAR_DIR).tmp.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	echo '正在下载 Tree-sitter NASM Grammar $(NASM_GRAMMAR_VERSION)...'; \
+	$(GIT) clone --depth 1 --branch "$(NASM_GRAMMAR_VERSION)" --single-branch "$(NASM_GRAMMAR_URL)" "$$tmp"; \
+	test -f "$$tmp/src/parser.c"; \
+	mv "$$tmp" "$(NASM_GRAMMAR_DIR)"
+
 # 创建构建目录。
 $(BUILD_DIR):
 	@mkdir -p "$@"
@@ -86,9 +107,23 @@ $(EDITOR_OBJ): $(SOURCE) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
 $(PARSER_OBJ): $(PARSER_SRC) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
 	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(GRAMMAR_DIR)/src" -MMD -MP -c "$<" -o "$@"
 
+$(NASM_PARSER_OBJ): $(NASM_PARSER_SRC) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(NASM_GRAMMAR_DIR)/src" -MMD -MP -c "$<" -o "$@"
+
 # 链接编辑器、C grammar、Tree-sitter 核心库及平台相关系统框架。
 $(TARGET): $(OBJECTS) $(CONFIG_STAMP)
 	$(CC) $(LDFLAGS) $(OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+# 使用真实 Tree-sitter 验证增量语法树、局部高亮和智能编辑。
+$(BUILD_DIR)/syntax-smart-test: tests/syntax_smart.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/syntax_smart.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+$(BUILD_DIR)/syntax-nasm-test: tests/syntax_nasm.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/syntax_nasm.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+test-syntax: $(BUILD_DIR)/syntax-smart-test $(BUILD_DIR)/syntax-nasm-test
+	./$(BUILD_DIR)/syntax-smart-test
+	./$(BUILD_DIR)/syntax-nasm-test
 
 # 删除编译产物，但保留已经下载的 grammar，便于离线重新编译。
 clean:
@@ -96,7 +131,7 @@ clean:
 
 # 彻底清理：额外删除本地下载的 grammar，下次 make 时重新下载。
 distclean: clean
-	$(RM) -r "$(GRAMMAR_DIR)"
+	$(RM) -r "$(GRAMMAR_DIR)" "$(NASM_GRAMMAR_DIR)"
 
 # 自动载入编译器生成的依赖文件；首次构建时这些文件不存在也不会报错。
 -include $(OBJECTS:.o=.d)

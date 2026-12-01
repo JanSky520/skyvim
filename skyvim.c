@@ -25,6 +25,8 @@
 #include <wchar.h>
 #include <signal.h>
 #include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <tree_sitter/api.h>
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -32,14 +34,17 @@
 #include <IOKit/ps/IOPSKeys.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#include <sys/event.h>
 #include <copyfile.h>
 #include <IOKit/IOKitLib.h>
 #elif defined(__linux__)
 #include <sys/xattr.h>
+#include <sys/inotify.h>
 #include <glob.h>
 #endif
 
 extern const TSLanguage *tree_sitter_c(void);
+extern const TSLanguage *tree_sitter_nasm(void);
 
 #ifndef INDENT_GUIDES
 #define INDENT_GUIDES 1
@@ -58,8 +63,11 @@ extern const TSLanguage *tree_sitter_c(void);
 #define GUIDE_GRADIENT_PERIOD 24
 #define GUIDE_PHASES 4
 #define INPUT_BATCH_MAX 256
-#define INPUT_IDLE_MS 100
+#define CLIPBOARD_TIMEOUT_MS 300
+#define BATTERY_RESCAN_MS 10000
 #define STATUS_INTERVAL_MS 1000
+#define FILE_CHECK_INTERVAL_MS 1000
+#define FILE_WATCH_FALLBACK_MS 5000
 #ifndef NERD_BATTERY_ICONS
 #define NERD_BATTERY_ICONS 1
 #endif
@@ -94,6 +102,7 @@ extern const TSLanguage *tree_sitter_c(void);
 #define MOCHA_SUBTEXT "\x1b[38;2;166;173;200m"
 #define MOCHA_OVERLAY "\x1b[38;2;127;132;156m"
 #define MOCHA_MAUVE "\x1b[38;2;203;166;247m"
+#define MOCHA_LAVENDER "\x1b[38;2;180;190;254m"
 #define MOCHA_GREEN "\x1b[38;2;166;227;161m"
 #define MOCHA_PEACH "\x1b[38;2;250;179;135m"
 #define MOCHA_YELLOW "\x1b[38;2;249;226;175m"
@@ -113,6 +122,7 @@ extern const TSLanguage *tree_sitter_c(void);
 #define MOCHA_BLUE_BG "\x1b[48;2;137;180;250m"
 #define MOCHA_RESOURCE_BG "\x1b[48;2;43;63;76m"
 #define MOCHA_ENERGY_BG "\x1b[48;2;48;66;57m"
+#define MOCHA_VISUAL_BG "\x1b[48;2;88;91;112m"
 #define MOCHA_FILE_INFO_BG "\x1b[48;2;59;53;78m"
 #define MOCHA_EDITOR_STYLE "\x1b[0m" MOCHA_BASE_BG MOCHA_TEXT
 
@@ -126,6 +136,8 @@ enum editorKey {
     PAGE_UP,
     PAGE_DOWN,
     MOUSE_CLICK,
+    MOUSE_DRAG,
+    MOUSE_RELEASE,
     MOUSE_UP,
     MOUSE_DOWN,
     PASTE_BEGIN,
@@ -136,13 +148,20 @@ enum editorMode {
     MODE_NORMAL = 0,
     MODE_INSERT,
     MODE_COMMAND,
-    MODE_SEARCH
+    MODE_SEARCH,
+    MODE_VISUAL
 };
 
 enum editorEol {
     EOL_NONE,
     EOL_LF,
     EOL_CRLF
+};
+
+enum syntaxLanguage {
+    SYNTAX_NONE,
+    SYNTAX_C,
+    SYNTAX_NASM
 };
 
 enum editorHighlight {
@@ -174,9 +193,16 @@ enum editorEncoding {
     ENCODING_COUNT
 };
 
+typedef struct columnCheckpoint { int cx, rx; } columnCheckpoint;
+
 typedef struct erow {
     size_t capacity;
     size_t hlCapacity;
+    size_t countedBytes;
+    int countedSize;
+    struct columnCheckpoint *columns;
+    size_t columnCount, columnCapacity;
+    int columnBuilt, columnRx;
     int size;
     char *chars;
     int simpleAscii;
@@ -189,7 +215,7 @@ typedef struct syntaxBracket {
     TSPoint point;
     unsigned char color;
     char expected;
-    size_t previous;
+    size_t previous, mate;
 } syntaxBracket;
 
 typedef struct indentScope {
@@ -209,6 +235,7 @@ typedef struct editorConfig {
     int rowoff;
     int coloff;
     enum editorMode mode;
+    int visualY, visualX;
     char command[PATH_MAX + 16];
     int commandLen;
     int commandCompleteIndex;
@@ -227,32 +254,41 @@ typedef struct editorConfig {
     size_t hexPos, hexTop;
     int hexEditing, hexNibble;
     int hexChanged;
+    int hexUtf8Preview;
     char hexSearch[256], hexPreviousSearch[256];
     int hexSearchLen, hexPreviousSearchLen;
     unsigned char hexPattern[256];
     size_t hexPatternLen;
     int hexPatternInvalid;
     size_t hexSearchStart, hexSearchTop;
-    int leaderPending;
+    int pendingPrefix;
+    size_t whichKeyPage;
     int dirty;
     int eol;
     char *filename;
     struct stat fileSnapshot;
     int snapshotValid;
+    int externalNotice;
     TSTree *syntaxTree;
     size_t syntaxInputLength;
     int syntaxLengthValid;
     size_t syntaxPrefixOffset;
+    size_t *syntaxOffsets;
+    size_t syntaxOffsetCount, syntaxOffsetCapacity;
+    size_t syntaxBytes;
     int syntaxPrefixRow;
     int syntaxParseDirty;
     int syntaxPaintDirty;
     int syntaxPaintFirst, syntaxPaintEnd;
+    int syntaxCacheFirst, syntaxCacheEnd;
     syntaxBracket *syntaxBrackets;
     size_t syntaxBracketCount, syntaxBracketCapacity;
     int syntaxBracketsDirty;
+    int bracketReuse, bracketShiftY, bracketShiftX, bracketShiftDelta;
     indentScope guide;
     int guideCursorY, guideCursorX, guideValid;
     int newfile;
+    enum syntaxLanguage syntaxLanguage;
     TSParser *parser;
     TSQuery *query;
     int syntaxDirty;
@@ -290,6 +326,7 @@ typedef struct editorGlobal {
     char powerText[24];
 } editorGlobal;
 static TSQuery *sharedCQuery, *sharedBracketQuery;
+static TSQuery *sharedNasmQuery, *sharedNasmBracketQuery;
 static TSQueryCursor *sharedQueryCursor;
 static editorGlobal G;
 static editorConfig initialBuffer;
@@ -301,12 +338,16 @@ static int tabDirty = 1, tabLastDirty = -1;
 static int tabRightColumn;
 static size_t tabDrawFirst, tabDrawCount;
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd);
+static void editorSyntaxBeforeInlineEdit(int y, int x, const char *removed, int removedLen, const char *added, int addedLen);
 static int editorSyntaxContext(void);
+static int editorFindBracketMate(int y, int x, TSPoint *mate);
 static void editorFreeBuffer(void);
 static void initEditor(void);
 static int editorEditBuffer(const char *name);
 static void editorEnsureTabVisible(void);
 static void editorCloseBuffer(size_t index, int force);
+static void editorCheckExternalFiles(void);
+static void editorExternalNotice(int notice);
 static int rawActive = 0;
 static int kittyColorsActive = 0;
 static int screenActive = 0;
@@ -315,11 +356,21 @@ static unsigned char inputBuffer[4096];
 static size_t inputPos = 0;
 static size_t inputLen = 0;
 static int pasteActive = 0;
+static int mouseHeld;
 static int pasteCR = 0;
 static volatile sig_atomic_t stopSignal = 0;
-static int64_t nextStatusSample = 0;
+static int64_t nextStatusSample = 0, nextFileCheck = 0, escapeDeadline = 0;
+static int fileWatchFd = -1, fileWatchDirty = 1, fileWatchComplete;
+static int64_t fileWatchRetry;
+static void editorWatchFree(void);
+static volatile sig_atomic_t resizePending = 1;
+static int signalPipe[2] = {-1, -1};
+static pid_t clipboardReap[32];
+static size_t clipboardReapCount;
+static void editorReapClipboard(void);
 
 static void editorSetStatusMessage(const char *fmt, ...);
+static void editorCopyDeleted(const char *bytes, size_t len, int newline);
 
 static int writeFull(int fd, const char *buf, size_t len) {
     while (len > 0) {
@@ -339,7 +390,7 @@ static int writeFull(int fd, const char *buf, size_t len) {
 static void disableRawMode(void) {
     if (screenActive) {
         screenActive = 0;
-        const char seq[] = "\x1b[?2026l\x1b[r\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[m\x1b[?1049l\x1b[0 q\x1b[?25h";
+        const char seq[] = "\x1b[?2026l\x1b[r\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?2004l\x1b[m\x1b[?1049l\x1b[0 q\x1b[?25h";
         (void)writeFull(STDOUT_FILENO, seq, sizeof(seq) - 1);
     }
     if (kittyColorsActive) {
@@ -378,15 +429,47 @@ static void writeAll(const char *buf, size_t len) {
     if (writeFull(STDOUT_FILENO, buf, len) < 0) die("终端写入失败");
 }
 
+static void editorSignalWake(void) {
+    int saved = errno;
+    if (signalPipe[1] >= 0) { char byte = 0; (void)write(signalPipe[1], &byte, 1); }
+    errno = saved;
+}
+
 static void editorStopSignal(int signo) {
     stopSignal = signo;
+    editorSignalWake();
+}
+
+static void editorResizeSignal(int signo) {
+    (void)signo;
+    resizePending = 1;
+    editorSignalWake();
+}
+
+static void editorCloseSignalPipe(void) {
+    for (int i = 0; i < 2; i++) {
+        if (signalPipe[i] >= 0) close(signalPipe[i]);
+        signalPipe[i] = -1;
+    }
+}
+
+static void editorDrainSignalPipe(void) {
+    char bytes[128];
+    while (read(signalPipe[0], bytes, sizeof(bytes)) > 0) {}
 }
 
 static void editorInstallSignals(void) {
+    if (pipe(signalPipe) < 0) die("signal pipe");
+    for (int i = 0; i < 2; i++) {
+        if (fcntl(signalPipe[i], F_SETFL, O_NONBLOCK) < 0 || fcntl(signalPipe[i], F_SETFD, FD_CLOEXEC) < 0) die("signal pipe flags");
+    }
+    if (atexit(editorCloseSignalPipe) != 0) die("signal pipe cleanup");
     struct sigaction sa = {0};
     sa.sa_handler = editorStopSignal;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGTERM, &sa, NULL) < 0 || sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGHUP, &sa, NULL) < 0) die("sigaction");
+    sa.sa_handler = editorResizeSignal;
+    if (sigaction(SIGWINCH, &sa, NULL) < 0) die("sigaction SIGWINCH");
     sa.sa_handler = SIG_IGN;
     if (sigaction(SIGPIPE, &sa, NULL) < 0) die("sigaction SIGPIPE");
 }
@@ -418,7 +501,7 @@ static void enableRawMode(void) {
         const char colors[] = "\x1b]10;#cdd6f4\x1b\\\x1b]11;#1e1e2e\x1b\\\x1b]12;#f5e0dc\x1b\\";
         writeAll(colors, sizeof(colors) - 1);
     }
-    const char seq[] = "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[2 q" MOCHA_EDITOR_STYLE "\x1b[2J\x1b[H";
+    const char seq[] = "\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[2 q" MOCHA_EDITOR_STYLE "\x1b[2J\x1b[H";
     writeAll(seq, sizeof(seq) - 1);
 }
 
@@ -459,10 +542,12 @@ static int editorParseMouse(const char *seq, size_t len, int final) {
             digits = 0;
         } else return -1;
     }
-    if (field != 2 || !digits || value[1] < 1 || value[2] < 1 || final != 'M') return -1;
+    if (field != 2 || !digits || value[1] < 1 || value[2] < 1 || (final != 'M' && final != 'm')) return -1;
     int button = value[0] & ~(4 | 8 | 16);
     G.mousex = value[1];
     G.mousey = value[2];
+    if (final == 'm') return button == 0 ? MOUSE_RELEASE : -1;
+    if (button == 32) return MOUSE_DRAG;
     if (button == 0) return MOUSE_CLICK;
     if (button == 64) return MOUSE_UP;
     if (button == 65) return MOUSE_DOWN;
@@ -472,7 +557,6 @@ static int editorParseMouse(const char *seq, size_t len, int final) {
 static int editorReadTerminalKey(void) {
     static int pending = -1;
     static int state = 0;
-    static int64_t escDeadline = 0;
     static char seq[64];
     static size_t len = 0;
     static int overflow = 0;
@@ -500,16 +584,18 @@ static int editorReadTerminalKey(void) {
         pending = -1;
         if (c != '\x1b') return c;
         state = 3;
-        escDeadline = editorNowMs() + ESC_TIMEOUT_MS;
+        escapeDeadline = editorNowMs() + ESC_TIMEOUT_MS;
     }
     if (state == 3) {
         int first = editorReadByte();
         if (first == -1) {
-            if (editorNowMs() < escDeadline) return -1;
+            if (editorNowMs() < escapeDeadline) return -1;
+            escapeDeadline = 0;
             state = 0;
             return '\x1b';
         }
         if (first != '[' && first != 'O') {
+            escapeDeadline = 0;
             state = 0;
             pending = first;
             return '\x1b';
@@ -520,10 +606,14 @@ static int editorReadTerminalKey(void) {
     }
     for (;;) {
         int c = editorReadByte();
-        if (c == -1) return -1;
+        if (c == -1) {
+            if (escapeDeadline && editorNowMs() >= escapeDeadline) { state = 0; escapeDeadline = 0; }
+            return -1;
+        }
+        escapeDeadline = editorNowMs() + ESC_TIMEOUT_MS;
         if (c == '\x1b') {
-            state = 0;
-            pending = c;
+            state = 0; pending = c;
+            escapeDeadline = editorNowMs();
             return -1;
         }
         if (c >= 0x20 && c <= 0x3f) {
@@ -532,7 +622,7 @@ static int editorReadTerminalKey(void) {
             continue;
         }
         int kind = state;
-        state = 0;
+        state = 0; escapeDeadline = 0;
         if (overflow || c < 0x40 || c > 0x7e) return -1;
         if (kind == 1 && len > 0 && seq[0] == '<') return editorParseMouse(seq, len, c);
         if (len == 0) {
@@ -668,54 +758,93 @@ static int utf8Unit(const char *s, int len, int col, int *width, int *cp) {
     return n;
 }
 
+static void editorColumnsInvalidate(erow *row, int at) {
+    if (at > row->columnBuilt) return;
+    size_t lo = 0, hi = row->columnCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (row->columns[mid].cx < at) lo = mid + 1; else hi = mid;
+    }
+    if (lo > 0) lo--;
+    row->columnCount = lo;
+    row->columnBuilt = lo ? row->columns[lo - 1].cx : 0;
+    row->columnRx = lo ? row->columns[lo - 1].rx : 0;
+}
+
+static void editorColumnsExtend(erow *row, int target, int byRx) {
+    if (row->simpleAscii) return;
+    while (row->columnBuilt < row->size && (byRx ? row->columnRx <= target : row->columnBuilt < target)) {
+        int width, cp;
+        row->columnBuilt += utf8Unit(row->chars + row->columnBuilt, row->size - row->columnBuilt, row->columnRx, &width, &cp);
+        row->columnRx += width;
+        int prev = row->columnCount ? row->columns[row->columnCount - 1].cx : 0;
+        if (row->columnBuilt - prev >= 64) {
+            if (row->columnCount == row->columnCapacity) {
+                size_t cap = row->columnCapacity ? row->columnCapacity * 2 : 16;
+                row->columns = xrealloc(row->columns, cap * sizeof(*row->columns));
+                row->columnCapacity = cap;
+            }
+            row->columns[row->columnCount++] = (columnCheckpoint){row->columnBuilt, row->columnRx};
+        }
+    }
+}
+
+static columnCheckpoint editorColumnStart(erow *row, int target, int byRx, int strict) {
+    editorColumnsExtend(row, target, byRx);
+    size_t lo = 0, hi = row->columnCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int value = byRx ? row->columns[mid].rx : row->columns[mid].cx;
+        if (value < target || (!strict && value == target)) lo = mid + 1; else hi = mid;
+    }
+    return lo ? row->columns[lo - 1] : (columnCheckpoint){0, 0};
+}
+
 static int editorRowCxToRx(erow *row, int cx) {
     if (row->simpleAscii) return cx;
-    int rx = 0;
-    for (int j = 0; j < cx;) {
+    columnCheckpoint p = editorColumnStart(row, cx, 0, 0);
+    while (p.cx < cx && p.cx < row->size) {
         int width, cp;
-        int n = utf8Unit(row->chars + j, row->size - j, rx, &width, &cp);
-        if (j + n > cx) break;
-        rx += width;
-        j += n;
+        int n = utf8Unit(row->chars + p.cx, row->size - p.cx, p.rx, &width, &cp);
+        if (p.cx + n > cx) break;
+        p.cx += n; p.rx += width;
     }
-    return rx;
+    return p.rx;
 }
 
 static int editorRowRxToCx(erow *row, int target) {
     if (row->simpleAscii) return target < 0 ? 0 : target > row->size ? row->size : target;
-    int rx = 0, cx = 0;
-    while (cx < row->size) {
+    columnCheckpoint p = editorColumnStart(row, target, 1, 0);
+    while (p.cx < row->size) {
         int width, cp;
-        int n = utf8Unit(row->chars + cx, row->size - cx, rx, &width, &cp);
-        if (width > target - rx) break;
-        rx += width;
-        cx += n;
+        int n = utf8Unit(row->chars + p.cx, row->size - p.cx, p.rx, &width, &cp);
+        if (width > target - p.rx) break;
+        p.rx += width; p.cx += n;
     }
-    return cx;
+    return p.cx;
 }
 
 static int editorRowPrevCx(erow *row, int cx) {
     if (row->simpleAscii) return cx > 0 ? cx - 1 : 0;
-    int pos = 0, rx = 0;
-    while (pos < cx) {
+    columnCheckpoint p = editorColumnStart(row, cx, 0, 1);
+    while (p.cx < cx) {
         int width, cp;
-        int n = utf8Unit(row->chars + pos, row->size - pos, rx, &width, &cp);
-        if (pos + n >= cx) return pos;
-        pos += n;
-        rx += width;
+        int n = utf8Unit(row->chars + p.cx, row->size - p.cx, p.rx, &width, &cp);
+        if (p.cx + n >= cx) return p.cx;
+        p.cx += n; p.rx += width;
     }
     return 0;
 }
 
 static int editorRowBoundary(erow *row, int cx) {
     if (row->simpleAscii) return cx > row->size ? row->size : cx;
-    int pos = 0, rx = 0;
-    while (pos < cx && pos < row->size) {
+    columnCheckpoint p = editorColumnStart(row, cx, 0, 0);
+    while (p.cx < cx && p.cx < row->size) {
         int width, cp;
-        pos += utf8Unit(row->chars + pos, row->size - pos, rx, &width, &cp);
-        rx += width;
+        p.cx += utf8Unit(row->chars + p.cx, row->size - p.cx, p.rx, &width, &cp);
+        p.rx += width;
     }
-    return pos;
+    return p.cx;
 }
 
 static size_t editorGrowCapacity(size_t current, size_t needed) {
@@ -733,7 +862,24 @@ static void editorReserveChars(erow *row, size_t needed) {
     row->chars = xrealloc(row->chars, row->capacity);
 }
 
+static void editorAccountRow(erow *row) {
+    size_t bytes = (size_t)row->size + (row->eol == EOL_CRLF ? 2u : row->eol == EOL_LF ? 1u : 0u);
+    E.textBytes -= row->countedBytes;
+    E.textBytes += bytes;
+    row->countedBytes = bytes;
+    E.syntaxBytes -= (size_t)row->countedSize;
+    E.syntaxBytes += (size_t)row->size;
+    row->countedSize = row->size;
+}
+
+static void editorSetRowEol(erow *row, int eol) {
+    row->eol = eol;
+    editorAccountRow(row);
+}
+
 static void editorUpdateRow(erow *row) {
+    editorAccountRow(row);
+    editorColumnsInvalidate(row, 0);
     if (row->size > (INT_MAX - 1) / TAB_STOP) {
         errno = EOVERFLOW;
         die("渲染行过长");
@@ -772,6 +918,7 @@ static void editorInsertRow(int at, const char *s, size_t len) {
     if (at < E.numrows)
         memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (size_t)(E.numrows - at));
 
+    E.row[at] = (erow){0};
     E.row[at].size = (int)len;
     E.row[at].capacity = len + 1;
     E.row[at].hlCapacity = 0;
@@ -787,16 +934,20 @@ static void editorInsertRow(int at, const char *s, size_t len) {
     editorUpdateRow(&E.row[at]);
 
     E.numrows++;
+    E.syntaxBytes++;
 }
 
 static void editorFreeRow(erow *row) {
     free(row->chars);
     free(row->hl);
+    free(row->columns);
 }
 
 static void editorDelRow(int at) {
     if (at < 0 || at >= E.numrows) return;
     if (E.parser) editorSyntaxBeforeEdit(at, 0, (uint32_t)E.row[at].size + 1, 0, (TSPoint){(uint32_t)at + 1, 0}, (TSPoint){(uint32_t)at, 0});
+    E.textBytes -= E.row[at].countedBytes;
+    E.syntaxBytes -= (size_t)E.row[at].countedSize + 1;
     E.encodingCounts[E.row[at].encoding]--;
     editorFreeRow(&E.row[at]);
     E.syntaxDirty = 1;
@@ -814,18 +965,18 @@ static void editorRowInsertChar(erow *row, int at, const char *bytes, int n) {
     }
     if (E.parser) {
         int y = (int)(row - E.row);
-        editorSyntaxBeforeEdit(y, at, 0, (uint32_t)n, (TSPoint){(uint32_t)y, (uint32_t)at}, (TSPoint){(uint32_t)y, (uint32_t)at + (uint32_t)n});
+        editorSyntaxBeforeInlineEdit(y, at, NULL, 0, bytes, n);
     }
+    int printable = 1;
+    for (int i = 0; i < n; i++) if ((unsigned char)bytes[i] < 32 || (unsigned char)bytes[i] >= 127) printable = 0;
+    int appendPrintable = printable && at == row->size;
+    if (!appendPrintable) editorColumnsInvalidate(row, at);
     editorReserveChars(row, (size_t)row->size + (size_t)n + 1);
     memmove(row->chars + at + n, row->chars + at, (size_t)(row->size - at + 1));
     memcpy(row->chars + at, bytes, (size_t)n);
     row->size += n;
-    int simple = row->simpleAscii;
-    for (int i = 0; simple && i < n; i++) {
-        unsigned char c = (unsigned char)bytes[i];
-        if (c < 32 || c >= 127) simple = 0;
-    }
-    if (simple) E.syntaxDirty = 1;
+    editorAccountRow(row);
+    if (appendPrintable || (row->simpleAscii && printable)) E.syntaxDirty = 1;
     else editorUpdateRow(row);
 }
 
@@ -852,10 +1003,11 @@ static void editorRowDelChar(erow *row, int at) {
     int n = utf8Unit(row->chars + at, row->size - at, editorRowCxToRx(row, at), &width, &cp);
     if (E.parser) {
         int y = (int)(row - E.row);
-        editorSyntaxBeforeEdit(y, at, (uint32_t)n, 0, (TSPoint){(uint32_t)y, (uint32_t)at + (uint32_t)n}, (TSPoint){(uint32_t)y, (uint32_t)at});
+        editorSyntaxBeforeInlineEdit(y, at, row->chars + at, n, NULL, 0);
     }
     memmove(row->chars + at, row->chars + at + n, (size_t)(row->size - at - n + 1));
     row->size -= n;
+    editorAccountRow(row);
     if (row->simpleAscii) E.syntaxDirty = 1;
     else editorUpdateRow(row);
 
@@ -874,13 +1026,14 @@ static void editorInsertChar(int c, int autoPair) {
         E.cx = editorRowBoundary(&E.row[E.cy], E.cx + 1);
         return;
     }
-    if (syntaxAware && (context == 1 || (context == 2 && c != '"') || (context == 3 && c != '\''))) autoPair = 0;
+    if (syntaxAware && (context == 1 || context == 5 || (context == 2 && c != '"') || (context == 3 && c != '\''))) autoPair = 0;
     if (autoPair) {
         if (c == '\'' || c == '"') {
             int escaped = 0;
             if (E.cy < E.numrows) {
                 erow *row = &E.row[E.cy];
-                for (int i = E.cx; i > 0 && row->chars[i - 1] == '\\'; i--) escaped = !escaped;
+                if (E.syntaxLanguage != SYNTAX_NASM)
+                    for (int i = E.cx; i > 0 && row->chars[i - 1] == '\\'; i--) escaped = !escaped;
                 if (!escaped && (!syntaxAware || context == (c == '"' ? 2 : 3)) && E.cx < row->size && row->chars[E.cx] == c) {
                     E.cx = editorRowBoundary(row, E.cx + 1);
                     return;
@@ -906,7 +1059,7 @@ static void editorInsertChar(int c, int autoPair) {
     if (E.cy == E.numrows) {
 
         if (E.numrows > 0 && E.row[E.numrows - 1].eol == EOL_NONE)
-            E.row[E.numrows - 1].eol = E.eol;
+            editorSetRowEol(&E.row[E.numrows - 1], E.eol);
         editorInsertRow(E.numrows, "", 0);
     }
 
@@ -920,16 +1073,16 @@ static void editorInsertNewline(void) {
     if (E.cx == 0) {
 
         if (E.cy == E.numrows && E.numrows > 0 && E.row[E.numrows - 1].eol == EOL_NONE)
-            E.row[E.numrows - 1].eol = E.eol;
+            editorSetRowEol(&E.row[E.numrows - 1], E.eol);
         editorInsertRow(E.cy, "", 0);
-        E.row[E.cy].eol = E.eol;
+        editorSetRowEol(&E.row[E.cy], E.eol);
     } else {
         erow *row = &E.row[E.cy];
         int eol = row->eol;
         editorInsertRow(E.cy + 1, &row->chars[E.cx], (size_t)(row->size - E.cx));
-        E.row[E.cy + 1].eol = eol;
+        editorSetRowEol(&E.row[E.cy + 1], eol);
         row = &E.row[E.cy];
-        row->eol = E.eol;
+        editorSetRowEol(row, E.eol);
         if (E.parser) editorSyntaxBeforeEdit(E.cy, E.cx, (uint32_t)(row->size - E.cx), 0, (TSPoint){(uint32_t)E.cy, (uint32_t)row->size}, (TSPoint){(uint32_t)E.cy, (uint32_t)E.cx});
         row->size = E.cx;
         row->chars[row->size] = '\0';
@@ -943,7 +1096,7 @@ static void editorInsertNewline(void) {
 static void editorInsertIndent(int count) {
     if (count <= 0) return;
     if (E.cy == E.numrows) {
-        if (E.numrows && E.row[E.numrows - 1].eol == EOL_NONE) E.row[E.numrows - 1].eol = E.eol;
+        if (E.numrows && E.row[E.numrows - 1].eol == EOL_NONE) editorSetRowEol(&E.row[E.numrows - 1], E.eol);
         editorInsertRow(E.numrows, "", 0);
     }
     char *spaces = xmalloc((size_t)count);
@@ -966,7 +1119,7 @@ static void editorSmartNewline(void) {
     while (right < row->size && (row->chars[right] == ' ' || row->chars[right] == '\t')) right++;
     char before = left > lead ? row->chars[left - 1] : 0;
     char after = right < row->size ? row->chars[right] : 0;
-    int code = E.parser && editorSyntaxContext() == 0;
+    int code = E.syntaxLanguage == SYNTAX_C && E.parser && editorSyntaxContext() == 0;
     int extra = code && before && strchr("{([", before) ? TAB_STOP : 0;
     int paired = extra && ((before == '{' && after == '}') || (before == '(' && after == ')') || (before == '[' && after == ']'));
     if (base > (INT_MAX - 1) / TAB_STOP - extra) extra = 0, paired = 0;
@@ -991,13 +1144,26 @@ static void editorSmartNewline(void) {
     }
 }
 
+static void editorRowDelBracket(erow *row, int at) {
+    if (E.parser) {
+        uint32_t y = (uint32_t)(row - E.row), x = (uint32_t)at;
+        editorSyntaxBeforeEdit((int)y, at, 1, 0, (TSPoint){y, x + 1}, (TSPoint){y, x});
+    }
+    memmove(row->chars + at, row->chars + at + 1, (size_t)(row->size - at));
+    row->size--;
+    editorAccountRow(row);
+    if (row->simpleAscii) E.syntaxDirty = 1;
+    else editorUpdateRow(row);
+    E.dirty = 1;
+}
+
 static void editorDelChar(void) {
     if (E.cy == E.numrows) {
         if (E.numrows == 0) return;
         E.cy--;
         E.cx = E.row[E.cy].size;
         if (E.row[E.cy].eol != EOL_NONE) {
-            E.row[E.cy].eol = EOL_NONE;
+            editorSetRowEol(&E.row[E.cy], EOL_NONE);
             E.syntaxDirty = 1;
             E.dirty = 1;
         }
@@ -1008,12 +1174,23 @@ static void editorDelChar(void) {
     erow *row = &E.row[E.cy];
     if (E.cx > 0) {
         E.cx = editorRowPrevCx(row, E.cx);
-        editorRowDelChar(row, E.cx);
+        TSPoint mate;
+        if (E.mode == MODE_INSERT && editorFindBracketMate(E.cy, E.cx, &mate)) {
+            int y = (int)mate.row, x = (int)mate.column;
+            if (y > E.cy || (y == E.cy && x > E.cx)) {
+                editorRowDelBracket(&E.row[y], x);
+                editorRowDelBracket(row, E.cx);
+            } else {
+                editorRowDelBracket(row, E.cx);
+                editorRowDelBracket(&E.row[y], x);
+                if (y == E.cy) E.cx--;
+            }
+        } else editorRowDelChar(row, E.cx);
         E.cx = editorRowBoundary(row, E.cx);
     } else {
         E.cx = E.row[E.cy - 1].size;
         editorRowAppendString(&E.row[E.cy - 1], row->chars, (size_t)row->size);
-        E.row[E.cy - 1].eol = row->eol;
+        editorSetRowEol(&E.row[E.cy - 1], row->eol);
         editorDelRow(E.cy);
         E.cy--;
         E.cx = editorRowBoundary(&E.row[E.cy], E.cx);
@@ -1024,8 +1201,22 @@ static void editorDeleteCurrentChar(void) {
     if (E.cy >= E.numrows) return;
     erow *row = &E.row[E.cy];
     if (E.cx >= row->size) return;
+    int width, cp;
+    int n = utf8Unit(row->chars + E.cx, row->size - E.cx, editorRowCxToRx(row, E.cx), &width, &cp);
+    editorCopyDeleted(row->chars + E.cx, (size_t)n, 0);
     editorRowDelChar(row, E.cx);
     E.cx = editorRowBoundary(row, E.cx);
+}
+
+static void editorDeleteCurrentLine(void) {
+    if (E.cy >= E.numrows) return;
+    erow *row = &E.row[E.cy];
+    int finalWithoutNewline = E.cy == E.numrows - 1 && row->eol == EOL_NONE;
+    editorCopyDeleted(row->chars, (size_t)row->size, 1);
+    if (finalWithoutNewline && E.cy > 0) editorSetRowEol(&E.row[E.cy - 1], EOL_NONE);
+    editorDelRow(E.cy);
+    if (E.cy >= E.numrows && E.cy > 0) E.cy--;
+    E.cx = 0;
 }
 
 static char *editorNewFilePath(const char *filename) {
@@ -1191,7 +1382,7 @@ static void editorBuildTextFromHex(void) {
         if (lf && end > start && E.hexData[end - 1] == '\r') { end--; eol = EOL_CRLF; }
         editorInsertRow(E.numrows, (const char *)E.hexData + start, end - start);
         erow *row = &E.row[E.numrows - 1];
-        row->eol = eol;
+        editorSetRowEol(row, eol);
         if (!foundEol && eol != EOL_NONE) { E.eol = eol; foundEol = 1; }
         size_t next = lf ? (size_t)(lf - E.hexData) + 1 : E.hexLen;
         if (!foundCursor && (cursor < next || (!lf && cursor == next))) {
@@ -1208,12 +1399,12 @@ static void editorBuildTextFromHex(void) {
     E.syntaxDirty = E.searchChanged = 1;
 }
 
-static int editorOpen(const char *filename) {
+static int editorOpenFile(const char *filename, int reload, int preferHex) {
     E.filename = strdup(filename);
     if (!E.filename) return -1;
     int fd = open(filename, O_RDONLY | O_NONBLOCK);
     if (fd < 0) {
-        if (errno != ENOENT) return -1;
+        if (reload || errno != ENOENT) return -1;
         char *path = editorNewFilePath(filename);
         if (!path) return -1;
         free(E.filename);
@@ -1242,8 +1433,10 @@ static int editorOpen(const char *filename) {
     if (!error && fstat(fd, &readEnd) < 0) error = errno;
     if (!error && !editorSameFile(&E.fileSnapshot, &readEnd)) error = EAGAIN;
     if (close(fd) < 0 && !error) error = errno;
+    if (!error && stat(filename, &readEnd) < 0) error = errno;
+    if (!error && !editorSameFile(&E.fileSnapshot, &readEnd)) error = EAGAIN;
     if (error) { errno = error; return -1; }
-    if (editorBinaryExtension() || !editorBytesAreText() || !editorHexTextFits()) {
+    if (preferHex == 1 || (preferHex < 0 && editorBinaryExtension()) || !editorBytesAreText() || !editorHexTextFits()) {
         E.hexView = E.hexChanged = 1;
     } else editorBuildTextFromHex();
     return 0;
@@ -1356,6 +1549,7 @@ static void editorSave(void) {
 
     if (srcfd >= 0) close(srcfd);
     E.snapshotValid = stat(path, &E.fileSnapshot) == 0;
+    fileWatchDirty = 1;
     tmp[dirlen] = '\0';
     int dirfd = open(tmp, O_RDONLY | O_DIRECTORY);
     if (dirfd < 0) { if (!cleanup_error) cleanup_error = errno; }
@@ -1368,6 +1562,7 @@ static void editorSave(void) {
     int was_new = E.newfile;
     E.newfile = 0;
     E.dirty = 0;
+    E.externalNotice = 0;
     if (cleanup_error) editorSetStatusMessage(" Saved; directory sync/cleanup warning: %s", strerror(cleanup_error));
     else if (was_new) editorSetStatusMessage(" New file created: %zu bytes", len);
     else editorSetStatusMessage(" %zu bytes written to disk", len);
@@ -1422,6 +1617,43 @@ static const char cHighlightQuery[] =
     "[\"const\" \"volatile\" \"static\" \"extern\" \"inline\" \"sizeof\" \"typedef\" \"struct\" \"union\" \"enum\"] @keyword\n"
     "[\"#include\" \"#define\" \"#if\" \"#ifdef\" \"#ifndef\" \"#elif\" \"#else\" \"#endif\" (preproc_directive)] @preprocessor\n"
     "[\"+\" \"-\" \"*\" \"&\" \"=\" \"==\" \"!=\" \"<\" \">\" \"&&\" \"||\" \"++\" \"--\" \"+=\" \"-=\" \"->\"] @operator\n";
+
+static const char nasmHighlightQuery[] =
+    "[\"(\" \")\" \"[\" \"]\" \"{\" \"}\"] @bracket\n"
+    "(comment) @comment\n"
+    "(string_literal) @string\n"
+    "[(number_literal) (float_literal) (packed_bcd_literal)] @number\n"
+    "(register) @property\n"
+    "(assembl_directive_target target: _ @number)\n"
+    "(preproc_multiline_macro spec: (preproc_multiline_macro_arg_spec) @number)\n"
+    "(label) @constant\n"
+    "[(line_here_token) (section_here_token)] @constant\n"
+    "(actual_instruction instruction: (word) @function)\n"
+    "(call_syntax_expression base: (word) @function)\n"
+    "[(instruction_prefix) (operand_prefix) (size_hint)] @type\n"
+    "(effective_address hint: _ @type)\n"
+    "(effective_address segment: _ @property)\n"
+    "(binary_expression operator: _ @operator)\n"
+    "(unary_expression operator: _ @operator)\n"
+    "(preproc_expression) @preprocessor\n"
+    "[(pseudo_instruction_dx) (pseudo_instruction_resx) (pseudo_instruction_incbin_command)\n"
+    " (pseudo_instruction_equ_command) (pseudo_instruction_times_prefix) (pseudo_instruction_alignx_macro)\n"
+    " (assembl_directive_target) (assembl_directive_defaults) (assembl_directive_sections)\n"
+    " (assembl_directive_absolute) (assembl_directive_symbols) (assembl_directive_common)\n"
+    " (assembl_directive_symbolfixes) (assembl_directive_cpu) (assembl_directive_floathandling)\n"
+    " (assembl_directive_org) (assembl_directive_sectalign)\n"
+    " (assembl_directive_primitive_target) (assembl_directive_primitive_defaults)\n"
+    " (assembl_directive_primitive_sections) (assembl_directive_primitive_absolute)\n"
+    " (assembl_directive_primitive_symbols) (assembl_directive_primitive_common)\n"
+    " (assembl_directive_primitive_symbolfixes) (assembl_directive_primitive_cpu)\n"
+    " (assembl_directive_primitive_floathandling) (assembl_directive_primitive_org)\n"
+    " (assembl_directive_primitive_sectalign) (assembl_directive_primitive_warning)\n"
+    " (assembl_directive_primitive_map) (struc_declaration) (struc_instance)] @directive\n"
+    "[(preproc_def) (preproc_function_def) (preproc_undef) (preproc_alias)\n"
+    " (preproc_multiline_macro) (preproc_multiline_unmacro) (preproc_if) (preproc_rotate)\n"
+    " (preproc_rep_loop) (preproc_include) (preproc_pathsearch) (preproc_depend) (preproc_use)\n"
+    " (preproc_push) (preproc_pop) (preproc_repl) (preproc_stacksize)\n"
+    " (preproc_local) (preproc_reporting) (preproc_pragma) (preproc_line) (preproc_clear)] @directive\n";
 
 static unsigned char editorSyntaxType(const char *name, uint32_t len) {
     static const struct {
@@ -1485,29 +1717,64 @@ static void editorSyntaxResetTree(void) {
     E.syntaxBrackets = NULL;
     E.syntaxBracketCount = E.syntaxBracketCapacity = 0;
     E.syntaxPrefixRow = 0; E.syntaxPrefixOffset = 0; E.syntaxLengthValid = 0;
+    free(E.syntaxOffsets); E.syntaxOffsets = NULL;
+    E.syntaxOffsetCount = E.syntaxOffsetCapacity = 0;
+    E.bracketReuse = 0;
     E.syntaxPaintFirst = E.syntaxPaintEnd = 0;
+    int cacheEnd = E.syntaxCacheEnd < E.numrows ? E.syntaxCacheEnd : E.numrows;
+    for (int y = E.syntaxCacheFirst; y < cacheEnd; y++) {
+        free(E.row[y].hl); E.row[y].hl = NULL; E.row[y].hlCapacity = 0;
+    }
+    E.syntaxCacheFirst = E.syntaxCacheEnd = 0;
     E.guideValid = 0; E.guide = (indentScope){0};
     E.syntaxParseDirty = E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
 }
 
 static size_t editorSyntaxOffset(int y) {
-    if (y < E.syntaxPrefixRow) { E.syntaxPrefixRow = 0; E.syntaxPrefixOffset = 0; }
+    enum { STRIDE = 256 };
+    if (!E.syntaxOffsetCount) {
+        if (!E.syntaxOffsetCapacity) {
+            E.syntaxOffsetCapacity = 16;
+            E.syntaxOffsets = xmalloc(E.syntaxOffsetCapacity * sizeof(*E.syntaxOffsets));
+        }
+        E.syntaxOffsets[0] = 0; E.syntaxOffsetCount = 1;
+    }
+    size_t block = (size_t)y / STRIDE;
+    if (block >= E.syntaxOffsetCount) block = E.syntaxOffsetCount - 1;
+    if (y < E.syntaxPrefixRow || (size_t)E.syntaxPrefixRow < block * STRIDE) {
+        E.syntaxPrefixRow = (int)(block * STRIDE);
+        E.syntaxPrefixOffset = E.syntaxOffsets[block];
+    }
     while (E.syntaxPrefixRow < y) {
         size_t step = (size_t)E.row[E.syntaxPrefixRow].size + 1;
         if (step > SIZE_MAX - E.syntaxPrefixOffset) E.syntaxPrefixOffset = SIZE_MAX; else E.syntaxPrefixOffset += step;
         E.syntaxPrefixRow++;
+        if (E.syntaxPrefixRow % STRIDE == 0 && (size_t)E.syntaxPrefixRow / STRIDE == E.syntaxOffsetCount) {
+            if (E.syntaxOffsetCount == E.syntaxOffsetCapacity) {
+                E.syntaxOffsetCapacity *= 2;
+                E.syntaxOffsets = xrealloc(E.syntaxOffsets, E.syntaxOffsetCapacity * sizeof(*E.syntaxOffsets));
+            }
+            E.syntaxOffsets[E.syntaxOffsetCount++] = E.syntaxPrefixOffset;
+        }
     }
     return E.syntaxPrefixOffset;
 }
 
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd) {
+    E.bracketReuse = 0;
     E.syntaxParseDirty = E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
+    int delta = (int)newEnd.row - (int)oldEnd.row;
+    if (delta && y < E.syntaxCacheEnd) {
+        if (y < E.syntaxCacheFirst) E.syntaxCacheFirst = y;
+        if (delta > 0 && E.syntaxCacheEnd <= INT_MAX - delta) E.syntaxCacheEnd += delta;
+    }
     if (E.syntaxLengthValid) {
         if (removed <= E.syntaxInputLength && added <= SIZE_MAX - (E.syntaxInputLength - removed)) E.syntaxInputLength = E.syntaxInputLength - removed + added;
         else E.syntaxLengthValid = 0;
     }
-    if (!E.syntaxTree) { E.syntaxPrefixRow = 0; E.syntaxPrefixOffset = 0; return; }
+    if (!E.syntaxTree) { E.syntaxPrefixRow = 0; E.syntaxPrefixOffset = 0; E.syntaxOffsetCount = 0; return; }
     size_t lineOffset = editorSyntaxOffset(y);
+    if (E.syntaxOffsetCount > (size_t)y / 256 + 1) E.syntaxOffsetCount = (size_t)y / 256 + 1;
     if (lineOffset > UINT32_MAX || (size_t)x > UINT32_MAX - lineOffset) { editorSyntaxResetTree(); return; }
     size_t offset = lineOffset + (size_t)x;
     if (offset > UINT32_MAX || added > UINT32_MAX - offset || removed > UINT32_MAX - offset) { editorSyntaxResetTree(); return; }
@@ -1516,6 +1783,53 @@ static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t adde
         .start_point = {(uint32_t)y, (uint32_t)x}, .old_end_point = oldEnd, .new_end_point = newEnd
     };
     ts_tree_edit(E.syntaxTree, &edit);
+}
+
+static int editorIdentifierBytes(const char *bytes, int len) {
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)bytes[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return 0;
+    }
+    return 1;
+}
+
+static void editorSyntaxBeforeInlineEdit(int y, int x, const char *removed, int removedLen, const char *added, int addedLen) {
+    int reuse = 0;
+    TSPoint start = {(uint32_t)y, (uint32_t)x};
+    TSPoint oldEnd = {(uint32_t)y, (uint32_t)x + (uint32_t)removedLen};
+    TSPoint newEnd = {(uint32_t)y, (uint32_t)x + (uint32_t)addedLen};
+    if (E.syntaxLanguage == SYNTAX_C && E.syntaxTree && !E.syntaxParseDirty && !E.syntaxBracketsDirty &&
+        x > 0 && x + removedLen < E.row[y].size && editorIdentifierBytes(removed, removedLen) && editorIdentifierBytes(added, addedLen)) {
+        TSNode root = ts_tree_root_node(E.syntaxTree);
+        TSNode node = ts_node_descendant_for_point_range(root, (TSPoint){(uint32_t)y, (uint32_t)x - 1},
+            (TSPoint){(uint32_t)y, (uint32_t)x + (uint32_t)removedLen + 1});
+        if (!ts_node_is_null(node) && !ts_node_has_error(root)) {
+            const char *type = ts_node_type(node);
+            TSPoint first = ts_node_start_point(node), last = ts_node_end_point(node);
+            reuse = (!strcmp(type, "identifier") || !strcmp(type, "field_identifier") || !strcmp(type, "type_identifier")) &&
+                first.row == (uint32_t)y && last.row == (uint32_t)y && first.column < start.column && last.column > oldEnd.column;
+        }
+    }
+    editorSyntaxBeforeEdit(y, x, (uint32_t)removedLen, (uint32_t)addedLen, oldEnd, newEnd);
+    if (reuse && E.syntaxTree) {
+        E.bracketReuse = 1;
+        E.bracketShiftY = y;
+        E.bracketShiftX = x + removedLen;
+        E.bracketShiftDelta = addedLen - removedLen;
+    }
+}
+
+static void editorShiftBracketColumns(void) {
+    size_t lo = 0, hi = E.syntaxBracketCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        TSPoint p = E.syntaxBrackets[mid].point;
+        if (p.row < (uint32_t)E.bracketShiftY || (p.row == (uint32_t)E.bracketShiftY && p.column < (uint32_t)E.bracketShiftX)) lo = mid + 1;
+        else hi = mid;
+    }
+    for (size_t i = lo; i < E.syntaxBracketCount && E.syntaxBrackets[i].point.row == (uint32_t)E.bracketShiftY; i++) {
+        E.syntaxBrackets[i].point.column = (uint32_t)((int64_t)E.syntaxBrackets[i].point.column + E.bracketShiftDelta);
+    }
 }
 
 static const char *editorSyntaxRead(void *payload, uint32_t byteIndex, TSPoint point, uint32_t *bytesRead) {
@@ -1539,24 +1853,39 @@ static void editorFreeSyntax(void) {
     if (E.parser) ts_parser_delete(E.parser);
     E.query = NULL;
     E.parser = NULL;
+    E.syntaxLanguage = SYNTAX_NONE;
 }
 
 static int editorInitTreeSitter(void) {
-    if (E.hexView) return 0;
+    if (E.hexView || !E.filename) return 0;
     const char *base = strrchr(E.filename, '/');
     base = base ? base + 1 : E.filename;
     const char *ext = strrchr(base, '.');
-    if (!ext || (strcmp(ext, ".c") != 0 && strcmp(ext, ".h") != 0)) return 0;
+    if (!ext) return 0;
+    const TSLanguage *language;
+    TSQuery **shared;
+    const char *query;
+    if (!strcasecmp(ext, ".asm") || !strcasecmp(ext, ".nasm") || !strcasecmp(ext, ".inc")) {
+        E.syntaxLanguage = SYNTAX_NASM;
+        language = tree_sitter_nasm();
+        shared = &sharedNasmQuery;
+        query = nasmHighlightQuery;
+    } else if (!strcmp(ext, ".c") || !strcmp(ext, ".h")) {
+        E.syntaxLanguage = SYNTAX_C;
+        language = tree_sitter_c();
+        shared = &sharedCQuery;
+        query = cHighlightQuery;
+    } else return 0;
     E.parser = ts_parser_new();
-    if (!E.parser || !ts_parser_set_language(E.parser, tree_sitter_c())) {
+    if (!E.parser || !ts_parser_set_language(E.parser, language)) {
         editorFreeSyntax();
-        editorSetStatusMessage(" Tree-sitter: incompatible C grammar");
+        editorSetStatusMessage(" Tree-sitter: incompatible grammar");
         return -1;
     }
     uint32_t errorOffset = 0;
     TSQueryError errorType = TSQueryErrorNone;
-    if (!sharedCQuery) sharedCQuery = ts_query_new(tree_sitter_c(), cHighlightQuery, (uint32_t)(sizeof(cHighlightQuery) - 1), &errorOffset, &errorType);
-    E.query = sharedCQuery;
+    if (!*shared) *shared = ts_query_new(language, query, (uint32_t)strlen(query), &errorOffset, &errorType);
+    E.query = *shared;
     if (!E.query) {
         editorFreeSyntax();
         editorSetStatusMessage(" Tree-sitter query error %d at %u", (int)errorType, (unsigned int)errorOffset);
@@ -1584,6 +1913,29 @@ static void editorSyntaxPaint(TSNode node, unsigned char hl) {
     }
 }
 
+static void editorPaintNasmDirectiveAt(TSPoint point) {
+    if (point.row < (uint32_t)E.syntaxPaintFirst || point.row >= (uint32_t)E.syntaxPaintEnd) return;
+    erow *row = &E.row[point.row];
+    uint32_t x = point.column;
+    while (x < (uint32_t)row->size && (row->chars[x] == ' ' || row->chars[x] == '\t' || row->chars[x] == '[')) x++;
+    unsigned char color = x < (uint32_t)row->size && row->chars[x] == '%' ? HL_PREPROCESSOR : HL_KEYWORD;
+    for (; x < (uint32_t)row->size; x++) {
+        unsigned char c = (unsigned char)row->chars[x];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '%' || c == '_')) break;
+        if (row->hl[x] < color) row->hl[x] = color;
+    }
+}
+
+static void editorPaintNasmDirective(TSNode node) {
+    TSPoint start = ts_node_start_point(node), end = ts_node_end_point(node);
+    editorPaintNasmDirectiveAt(start);
+    const char *type = ts_node_type(node);
+    if (end.row > start.row && (!strcmp(type, "preproc_multiline_macro") || !strcmp(type, "preproc_if") ||
+        !strcmp(type, "preproc_rep_loop") || !strcmp(type, "struc_declaration") || !strcmp(type, "struc_instance"))) {
+        if (end.column) editorPaintNasmDirectiveAt((TSPoint){end.row, 0});
+    }
+}
+
 static TSQueryCursor *editorSyntaxCursor(void) {
     if (!sharedQueryCursor) sharedQueryCursor = ts_query_cursor_new();
     return sharedQueryCursor;
@@ -1602,21 +1954,30 @@ static int editorSyntaxLiteralNode(TSNode node) {
 
 static void editorSyntaxParse(void) {
     if (!E.parser || !E.syntaxParseDirty) return;
-    if (!E.syntaxLengthValid) { E.syntaxInputLength = editorSyntaxOffset(E.numrows); E.syntaxLengthValid = 1; }
+    E.syntaxInputLength = E.syntaxBytes; E.syntaxLengthValid = 1;
     size_t len = E.syntaxInputLength;
     if (len > SYNTAX_MAX_BYTES) {
         if (!E.syntaxLimited) editorSetStatusMessage(" Tree-sitter paused: file exceeds 4 MiB");
-        editorSyntaxClear(); editorSyntaxResetTree();
+        if (!E.syntaxLimited) { editorSyntaxClear(); editorSyntaxResetTree(); }
         E.syntaxLimited = 1; E.syntaxParseDirty = 0;
         return;
     }
-    if (E.syntaxLimited) editorSetStatusMessage(" Tree-sitter C resumed");
+    if (E.syntaxLimited) editorSetStatusMessage(" Tree-sitter resumed");
     E.syntaxLimited = 0;
     TSInput input = {.payload = activeBuffer, .read = editorSyntaxRead, .encoding = TSInputEncodingUTF8};
     TSTree *tree = ts_parser_parse(E.parser, E.syntaxTree, input);
+    int keepBrackets = 0;
+    if (tree && E.syntaxTree && E.bracketReuse && !ts_node_has_error(ts_tree_root_node(tree))) {
+        uint32_t count = 0;
+        TSRange *ranges = ts_tree_get_changed_ranges(E.syntaxTree, tree, &count);
+        keepBrackets = count == 0;
+        free(ranges);
+        if (keepBrackets) editorShiftBracketColumns();
+    }
+    E.bracketReuse = 0;
     if (E.syntaxTree) ts_tree_delete(E.syntaxTree);
     E.syntaxTree = tree;
-    E.syntaxParseDirty = 0; E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
+    E.syntaxParseDirty = 0; E.syntaxPaintDirty = 1; E.syntaxBracketsDirty = !keepBrackets;
     if (!tree) {
         editorSyntaxClear(); editorSyntaxResetTree(); E.syntaxParseDirty = 0;
         editorSetStatusMessage(" Tree-sitter: parse failed");
@@ -1628,6 +1989,28 @@ static int editorSyntaxContext(void) {
     if (E.cy >= E.numrows) return 0;
     erow *row = &E.row[E.cy];
     int context = 0;
+    if (E.syntaxLanguage == SYNTAX_NASM) {
+        if (E.syntaxTree) {
+            TSPoint at = {(uint32_t)E.cy, (uint32_t)E.cx};
+            TSPoint left = {at.row, at.column ? at.column - 1 : 0};
+            TSNode node = ts_node_descendant_for_point_range(ts_tree_root_node(E.syntaxTree), left, at);
+            for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
+                TSPoint start = ts_node_start_point(node), end = ts_node_end_point(node);
+                if (start.row < at.row && end.row >= at.row && !strcmp(ts_node_type(node), "comment")) return 1;
+            }
+        }
+        for (int i = 0; i < E.cx; i++) {
+            char c = row->chars[i];
+            if (context) {
+                if (context == 5 && c == '\\' && i + 1 < E.cx) { i++; continue; }
+                if (c == (context == 2 ? '"' : context == 3 ? '\'' : '`')) context = 0;
+            } else if (c == ';') return 1;
+            else if (c == '"') context = 2;
+            else if (c == '\'') context = 3;
+            else if (c == '`') context = 5;
+        }
+        return context;
+    }
     if (E.syntaxTree) {
         TSPoint at = {(uint32_t)E.cy, (uint32_t)E.cx};
         TSPoint left = {at.row, at.column ? at.column - 1 : 0};
@@ -1678,21 +2061,24 @@ static void editorRainbowBrackets(void) {
     if (!E.syntaxBracketsDirty) return;
     E.syntaxBracketsDirty = 0; E.syntaxBracketCount = 0;
     if (!E.syntaxTree) return;
-    if (!sharedBracketQuery) {
+    TSQuery **bracketQuery = E.syntaxLanguage == SYNTAX_NASM ? &sharedNasmBracketQuery : &sharedBracketQuery;
+    if (!*bracketQuery) {
         static const char query[] = "[\"(\" \")\" \"[\" \"]\" \"{\" \"}\"] @bracket";
         uint32_t offset = 0; TSQueryError error = TSQueryErrorNone;
-        sharedBracketQuery = ts_query_new(tree_sitter_c(), query, (uint32_t)(sizeof(query) - 1), &offset, &error);
+        const TSLanguage *language = E.syntaxLanguage == SYNTAX_NASM ? tree_sitter_nasm() : tree_sitter_c();
+        *bracketQuery = ts_query_new(language, query, (uint32_t)(sizeof(query) - 1), &offset, &error);
     }
     TSQueryCursor *cursor = editorSyntaxCursor();
-    if (!cursor || !sharedBracketQuery) return;
+    if (!cursor || !*bracketQuery) return;
     ts_query_cursor_set_point_range(cursor, (TSPoint){0, 0}, (TSPoint){UINT32_MAX, UINT32_MAX});
-    ts_query_cursor_exec(cursor, sharedBracketQuery, ts_tree_root_node(E.syntaxTree));
+    ts_query_cursor_exec(cursor, *bracketQuery, ts_tree_root_node(E.syntaxTree));
     TSQueryMatch match; uint32_t capture;
     size_t top = SIZE_MAX, depth = 0;
     while (ts_query_cursor_next_capture(cursor, &match, &capture)) {
         TSNode node = match.captures[capture].node;
         if (editorSyntaxLiteralNode(node)) continue;
-        TSPoint point = ts_node_start_point(node);
+        TSPoint point = ts_node_start_point(node), end = ts_node_end_point(node);
+        if (end.row != point.row || end.column != point.column + 1) continue;
         if (point.row >= (uint32_t)E.numrows || point.column >= (uint32_t)E.row[point.row].size) continue;
         char c = E.row[point.row].chars[point.column];
         char expected = c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : 0;
@@ -1702,15 +2088,111 @@ static void editorRainbowBrackets(void) {
             E.syntaxBrackets = xrealloc(E.syntaxBrackets, E.syntaxBracketCapacity * sizeof(*E.syntaxBrackets));
         }
         size_t i = E.syntaxBracketCount++;
-        E.syntaxBrackets[i] = (syntaxBracket){point, HL_BRACKET, expected, top};
+        E.syntaxBrackets[i] = (syntaxBracket){point, HL_BRACKET, expected, top, SIZE_MAX};
         if (expected) { top = i; depth++; }
         else if (top != SIZE_MAX && E.syntaxBrackets[top].expected == c) {
             depth--;
             unsigned char color = (unsigned char)(HL_RAINBOW_0 + depth % (HL_RAINBOW_COUNT - HL_RAINBOW_0));
             E.syntaxBrackets[top].color = E.syntaxBrackets[i].color = color;
+            E.syntaxBrackets[top].mate = i;
+            E.syntaxBrackets[i].mate = top;
             top = E.syntaxBrackets[top].previous;
-        }
+        } else { top = SIZE_MAX; depth = 0; }
     }
+}
+
+static char editorClosingBracket(char c) {
+    return c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : 0;
+}
+
+static int editorBracketFallback(int targetY, int targetX, TSPoint *mate) {
+    typedef struct { TSPoint point; char expected; } bracketEntry;
+    bracketEntry *stack = NULL;
+    size_t count = 0, capacity = 0, target = SIZE_MAX;
+    int context = 0, found = 0;
+    int cLang = E.syntaxLanguage == SYNTAX_C;
+    int nasm = E.syntaxLanguage == SYNTAX_NASM;
+    for (int y = 0; y < E.numrows; y++) {
+        erow *row = &E.row[y];
+        for (int x = 0; x < row->size; x++) {
+            char c = row->chars[x], next = x + 1 < row->size ? row->chars[x + 1] : 0;
+            int at = y == targetY && x == targetX;
+            if (context == 1) { if (at) goto done; continue; }
+            if (context == 4) {
+                if (at) goto done;
+                if (c == '*' && next == '/') { context = 0; x++; }
+                continue;
+            }
+            if (context) {
+                if (at) goto done;
+                if ((cLang || context == 5) && c == '\\' && x + 1 < row->size) {
+                    if (y == targetY && x + 1 == targetX) goto done;
+                    x++; continue;
+                }
+                if (c == (context == 2 ? '"' : context == 3 ? '\'' : '`')) context = 0;
+                continue;
+            }
+            if ((cLang && c == '/' && next == '/') || (nasm && c == ';')) {
+                if (y == targetY && targetX >= x) goto done;
+                if (cLang) context = 1;
+                break;
+            }
+            if (cLang && c == '/' && next == '*') { context = 4; x++; continue; }
+            if ((cLang || nasm) && (c == '"' || c == '\'' || (nasm && c == '`'))) {
+                context = c == '"' ? 2 : c == '\'' ? 3 : 5;
+                continue;
+            }
+            char expected = editorClosingBracket(c);
+            if (expected) {
+                if (count == capacity) {
+                    capacity = editorGrowCapacity(capacity, count + 1);
+                    stack = xrealloc(stack, capacity * sizeof(*stack));
+                }
+                if (at) target = count;
+                stack[count++] = (bracketEntry){{(uint32_t)y, (uint32_t)x}, expected};
+            } else if (c == ')' || c == ']' || c == '}') {
+                if (!count || stack[count - 1].expected != c) {
+                    if (at || target != SIZE_MAX) goto done;
+                    count = 0;
+                    continue;
+                }
+                count--;
+                if (at) { *mate = stack[count].point; found = 1; goto done; }
+                if (target == count) { *mate = (TSPoint){(uint32_t)y, (uint32_t)x}; found = 1; goto done; }
+            }
+        }
+        if (y == targetY && target == SIZE_MAX) break;
+        if (context != 4 && (!cLang || !row->size || row->chars[row->size - 1] != '\\')) context = 0;
+    }
+done:
+    free(stack);
+    return found;
+}
+
+static int editorFindBracketMate(int y, int x, TSPoint *mate) {
+    if (y < 0 || y >= E.numrows || x < 0 || x >= E.row[y].size) return 0;
+    char c = E.row[y].chars[x];
+    if (!c || !strchr("()[]{}", c)) return 0;
+    if (E.parser) {
+        editorSyntaxParse();
+        editorRainbowBrackets();
+        size_t lo = 0, hi = E.syntaxBracketCount;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            TSPoint p = E.syntaxBrackets[mid].point;
+            if (p.row < (uint32_t)y || (p.row == (uint32_t)y && p.column < (uint32_t)x)) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < E.syntaxBracketCount) {
+            syntaxBracket *b = &E.syntaxBrackets[lo];
+            if (b->point.row == (uint32_t)y && b->point.column == (uint32_t)x && b->mate < E.syntaxBracketCount) {
+                *mate = E.syntaxBrackets[b->mate].point;
+                return 1;
+            }
+        }
+        if (E.syntaxTree && !ts_node_has_error(ts_tree_root_node(E.syntaxTree))) return 0;
+    }
+    return editorBracketFallback(y, x, mate);
 }
 
 static void editorSyntaxPaintRainbow(void) {
@@ -1738,6 +2220,13 @@ static void editorUpdateSyntax(void) {
     E.syntaxPaintFirst = first > SYNTAX_MARGIN ? first - SYNTAX_MARGIN : 0;
     E.syntaxPaintEnd = E.numrows - end > SYNTAX_MARGIN ? end + SYNTAX_MARGIN : E.numrows;
     E.syntaxPaintDirty = 0;
+    int cacheEnd = E.syntaxCacheEnd < E.numrows ? E.syntaxCacheEnd : E.numrows;
+    for (int y = E.syntaxCacheFirst; y < cacheEnd; y++) {
+        if (y >= E.syntaxPaintFirst && y < E.syntaxPaintEnd) continue;
+        free(E.row[y].hl); E.row[y].hl = NULL; E.row[y].hlCapacity = 0;
+    }
+    E.syntaxCacheFirst = E.syntaxPaintFirst;
+    E.syntaxCacheEnd = E.syntaxPaintEnd;
     editorRainbowBrackets();
     for (int y = E.syntaxPaintFirst; y < E.syntaxPaintEnd; y++) {
         erow *row = &E.row[y];
@@ -1758,7 +2247,9 @@ static void editorUpdateSyntax(void) {
             TSQueryCapture cap = match.captures[i];
             uint32_t nameLen = 0;
             const char *name = ts_query_capture_name_for_id(E.query, cap.index, &nameLen);
-            editorSyntaxPaint(cap.node, editorSyntaxType(name, nameLen));
+            if (E.syntaxLanguage == SYNTAX_NASM && nameLen == 9 && !memcmp(name, "directive", 9))
+                editorPaintNasmDirective(cap.node);
+            else editorSyntaxPaint(cap.node, editorSyntaxType(name, nameLen));
         }
     }
     editorSyntaxPaintRainbow();
@@ -1790,12 +2281,12 @@ static void editorEnterHex(void) {
         if (row->eol != EOL_NONE) E.hexData[E.hexLen++] = '\n';
         editorFreeRow(row);
     }
-    free(E.row); E.row = NULL; E.numrows = 0; E.rowCapacity = 0;
+    free(E.row); E.row = NULL; E.numrows = 0; E.rowCapacity = 0; E.textBytes = E.syntaxBytes = 0;
     memset(E.encodingCounts, 0, sizeof(E.encodingCounts));
     editorSyntaxResetTree();
     E.hexPos = cursor; E.hexTop = 0; E.hexNibble = -1;
     E.hexView = E.hexChanged = screenChanged = 1;
-    E.hexEditing = 0; E.leaderPending = 0;
+    E.hexEditing = 0; E.pendingPrefix = 0;
     E.matchY = E.matchX = -1;
 }
 
@@ -1842,8 +2333,15 @@ static void editorHexScroll(void) {
     if (row - E.hexTop >= height) E.hexTop = row - height + 1;
 }
 
+static void editorClampNormalCursor(void) {
+    if (E.hexView || E.mode != MODE_NORMAL || E.cy >= E.numrows) return;
+    erow *row = &E.row[E.cy];
+    if (row->size > 0 && E.cx >= row->size) E.cx = editorRowPrevCx(row, row->size);
+}
+
 static void editorScroll(void) {
     if (E.hexView) { editorHexScroll(); return; }
+    editorClampNormalCursor();
     E.rx = 0;
     if (E.cy < E.numrows) E.rx = editorRowCxToRx(&E.row[E.cy], E.cx);
 
@@ -1899,6 +2397,9 @@ static int editorIndentWidth(const erow *row) {
 
 static int editorGuideBlock(TSNode node) {
     const char *type = ts_node_type(node);
+    if (E.syntaxLanguage == SYNTAX_NASM)
+        return !strcmp(type, "preproc_multiline_macro") || !strcmp(type, "preproc_rep_loop") ||
+               !strcmp(type, "struc_declaration") || !strcmp(type, "struc_instance");
     return !strcmp(type, "compound_statement") || !strcmp(type, "field_declaration_list") ||
            !strcmp(type, "enumerator_list") || !strcmp(type, "initializer_list");
 }
@@ -1999,18 +2500,58 @@ static void editorDrawIndent(abuf *ab, int from, int to, int indent, int y, cons
     char color[32];
     int n = snprintf(color, sizeof(color), "\x1b[38;2;%u;%u;%um", (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
     if (n > 0 && (size_t)n < sizeof(color)) abAppend(ab, color, (size_t)n);
-    const char *glyph = utf8Width(0x2502) == 1 ? "│" : "|";
-    if (phase < 3 && utf8Width(0x2575) == 1 && utf8Width(0x2502) == 1) glyph = "╵";
+    const char *glyph = utf8Width(0x254e) == 1 ? "╎" : utf8Width(0x250a) == 1 ? "┊" : ":";
+    if (phase < 3 && utf8Width(0x2577) == 1 && (utf8Width(0x254e) == 1 || utf8Width(0x250a) == 1)) glyph = "╷";
     abAppend(ab, glyph, strlen(glyph));
     abAppend(ab, restore, strlen(restore));
     editorDrawSpaces(ab, to - E.guide.column - 1);
+}
+
+typedef struct visualRange {
+    int active, firstY, firstX, lastY, lastX;
+} visualRange;
+
+static visualRange editorVisualRange(void) {
+    if (E.mode != MODE_VISUAL || E.hexView) return (visualRange){0};
+    visualRange range = {1, E.visualY, E.visualX, E.cy, E.cx};
+    if (range.firstY > range.lastY || (range.firstY == range.lastY && range.firstX > range.lastX)) {
+        range.firstY = E.cy; range.firstX = E.cx;
+        range.lastY = E.visualY; range.lastX = E.visualX;
+    }
+    return range;
+}
+
+static int editorVisualRow(visualRange range, int y, int *first, int *end, int *newline) {
+    *first = *end = *newline = 0;
+    if (!range.active || y < range.firstY || y > range.lastY || y < 0 || y >= E.numrows) return 0;
+    erow *row = &E.row[y];
+    *first = y == range.firstY ? range.firstX : 0;
+    *end = y == range.lastY ? range.lastX : row->size;
+    if (*end < row->size && y == range.lastY) {
+        int width, cp;
+        *end += utf8Unit(row->chars + *end, row->size - *end, 0, &width, &cp);
+    } else if (row->eol != EOL_NONE) *newline = 1;
+    return *first < *end || *newline;
+}
+
+static int editorVisualRowChanged(visualRange a, visualRange b, int y) {
+    int af, ae, an, bf, be, bn;
+    int av = editorVisualRow(a, y, &af, &ae, &an);
+    int bv = editorVisualRow(b, y, &bf, &be, &bn);
+    return av != bv || (av && (af != bf || ae != be || an != bn));
+}
+
+static int editorVisualChanged(visualRange a, visualRange b) {
+    return a.active != b.active || (a.active && (a.firstY != b.firstY || a.firstX != b.firstX || a.lastY != b.lastY || a.lastX != b.lastX));
 }
 
 static void editorDrawRow(abuf *ab, erow *row) {
     int fileY = (int)(row - E.row);
     int guideVisible = INDENT_GUIDES && editorGuideOnRow(&E.guide, fileY) && E.guide.column >= E.coloff && E.guide.column - E.coloff < G.screencols;
     int indent = guideVisible ? editorIndentWidth(row) : 0;
-    if (row->simpleAscii && !row->hl && !E.searchLen && !guideVisible) {
+    int selectedFirst, selectedEnd, selectedNewline;
+    int selected = editorVisualRow(editorVisualRange(), fileY, &selectedFirst, &selectedEnd, &selectedNewline);
+    if (row->simpleAscii && !row->hl && !E.searchLen && !guideVisible && !selected) {
         if (E.coloff < row->size) {
             int n = row->size - E.coloff;
             if (n > G.screencols) n = G.screencols;
@@ -2025,6 +2566,10 @@ static void editorDrawRow(abuf *ab, erow *row) {
     const char *lineBG = E.cy < E.numrows && row == &E.row[E.cy] ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;
     int start = row->simpleAscii && !E.searchLen ? (E.coloff < row->size ? E.coloff : row->size) : 0;
     rx = start;
+    if (!row->simpleAscii && !E.searchLen && E.coloff > 0) {
+        start = editorRowRxToCx(row, E.coloff);
+        rx = editorRowCxToRx(row, start);
+    }
     for (int j = start; j < row->size;) {
         int width, cp;
         int n;
@@ -2039,13 +2584,14 @@ static void editorDrawRow(abuf *ab, erow *row) {
             if (match >= 0 && match < j + n) {
                 style = E.matchY >= 0 && E.matchY < E.numrows && row == &E.row[E.matchY] && match == E.matchX ? 2 : 1;
             }
+            if (selected && j < selectedEnd && j + n > selectedFirst) style = 3;
             unsigned char hl = row->hl ? row->hl[j] : HL_NORMAL;
             if (style != searchStyle) {
-                const char *bg = style == 2 ? MOCHA_CURRENT_MATCH_BG : style == 1 ? MOCHA_SEARCH_BG : lineBG;
+                const char *bg = style == 3 ? MOCHA_VISUAL_BG : style == 2 ? MOCHA_CURRENT_MATCH_BG : style == 1 ? MOCHA_SEARCH_BG : lineBG;
                 abAppend(ab, bg, strlen(bg));
             }
             if (style != searchStyle || (!style && hl != current)) {
-                const char *color = style ? MOCHA_DARK : editorSyntaxToColor(hl);
+                const char *color = style == 3 ? MOCHA_TEXT : style ? MOCHA_DARK : editorSyntaxToColor(hl);
                 abAppend(ab, color, strlen(color));
             }
             searchStyle = style;
@@ -2071,6 +2617,10 @@ static void editorDrawRow(abuf *ab, erow *row) {
         rx += width;
         j += n;
     }
+    if (selectedNewline && rx >= E.coloff && rx - E.coloff < G.screencols) {
+        abAppend(ab, MOCHA_VISUAL_BG MOCHA_TEXT " ", sizeof(MOCHA_VISUAL_BG MOCHA_TEXT " ") - 1);
+        searchStyle = 3;
+    }
     if (guideVisible && rx == indent && rx <= E.guide.column && (row->size == 0 || strspn(row->chars, " \t") == (size_t)row->size) && !searchStyle && E.guide.column < INT_MAX) {
         int from = rx > E.coloff ? rx : E.coloff;
         if (from <= E.guide.column) editorDrawIndent(ab, from, E.guide.column + 1, E.guide.column + 1, fileY, MOCHA_TEXT);
@@ -2085,21 +2635,52 @@ static void editorPosition(abuf *ab, int row, int col) {
     if (len > 0 && (size_t)len < sizeof(buf)) abAppend(ab, buf, (size_t)len);
 }
 
+static abuf *renderRows;
+static size_t renderRowCount;
+static abuf renderScratch;
+static void editorRenderInvalidate(void) {
+    for (size_t i = 0; i < renderRowCount; i++) renderRows[i].len = 0;
+}
+
+static void editorRenderFree(void) {
+    for (size_t i = 0; i < renderRowCount; i++) free(renderRows[i].b);
+    free(renderRows); renderRows = NULL; renderRowCount = 0;
+    free(renderScratch.b); renderScratch = (abuf){0};
+}
+
+static void editorRenderRow(abuf *ab, int y, abuf *row) {
+    if ((size_t)y >= renderRowCount) {
+        size_t count = (size_t)y + 1;
+        renderRows = xrealloc(renderRows, count * sizeof(*renderRows));
+        memset(renderRows + renderRowCount, 0, (count - renderRowCount) * sizeof(*renderRows));
+        renderRowCount = count;
+    }
+    abuf *old = &renderRows[y];
+    if (old->len == row->len && row->len && !memcmp(old->b, row->b, row->len)) return;
+    editorPosition(ab, y + 1, 1);
+    abAppend(ab, row->b, row->len);
+    old->len = 0;
+    abAppend(old, row->b, row->len);
+}
+
 static void editorDrawRows(abuf *ab, int begin, int end) {
     for (int y = begin; y < end; y++) {
-        editorPosition(ab, y + 2, 1);
+        abuf *row = &renderScratch; row->len = 0;
+        abAppend(row, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);
         int active = y + E.rowoff == E.cy;
-        if (active) abAppend(ab, MOCHA_SURFACE_BG, sizeof(MOCHA_SURFACE_BG) - 1);
-        abAppend(ab, "\x1b[2K", 4);
+        if (active) abAppend(row, MOCHA_SURFACE_BG, sizeof(MOCHA_SURFACE_BG) - 1);
+        abAppend(row, "\x1b[2K", 4);
         if (y >= E.numrows - E.rowoff) {
-            abAppend(ab, MOCHA_OVERLAY "~" MOCHA_TEXT, sizeof(MOCHA_OVERLAY "~" MOCHA_TEXT) - 1);
+            abAppend(row, MOCHA_OVERLAY "~" MOCHA_TEXT, sizeof(MOCHA_OVERLAY "~" MOCHA_TEXT) - 1);
         }
-        else editorDrawRow(ab, &E.row[y + E.rowoff]);
-        if (active) abAppend(ab, MOCHA_BASE_BG, sizeof(MOCHA_BASE_BG) - 1);
+        else editorDrawRow(row, &E.row[y + E.rowoff]);
+        if (active) abAppend(row, MOCHA_BASE_BG, sizeof(MOCHA_BASE_BG) - 1);
+        editorRenderRow(ab, y + 1, row);
     }
 }
 
 static void editorDrawScroll(abuf *ab, int delta) {
+    editorRenderInvalidate();
     char buf[64];
     int n = snprintf(buf, sizeof(buf), "\x1b[2;%dr\x1b[2;1H\x1b[%d%c\x1b[r",
                      G.screenrows + 1, delta > 0 ? delta : -delta, delta > 0 ? 'S' : 'T');
@@ -2142,6 +2723,12 @@ typedef struct batterySample {
 } batterySample;
 
 #if defined(__APPLE__)
+static io_service_t batteryService;
+static int64_t batteryNextScan;
+static void editorBatteryRelease(void) {
+    if (batteryService) IOObjectRelease(batteryService);
+    batteryService = 0;
+}
 static int editorBatteryNumber(CFDictionaryRef properties, CFStringRef key, int64_t *value) {
     CFTypeRef number = CFDictionaryGetValue(properties, key);
     if (!number || CFGetTypeID(number) != CFNumberGetTypeID()) return 0;
@@ -2204,11 +2791,15 @@ static batterySample editorBatterySample(void) {
     }
     if (info) CFRelease(info);
     sample.percent = percent;
-    io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleSmartBattery"));
-    if (!service) return sample;
+    int64_t now = editorNowMs();
+    if (!batteryService && now >= batteryNextScan) {
+        batteryNextScan = now + BATTERY_RESCAN_MS;
+        batteryService = IOServiceGetMatchingService(MACH_PORT_NULL, IOServiceMatching("AppleSmartBattery"));
+    }
+    if (!batteryService) return sample;
     CFMutableDictionaryRef properties = NULL;
-    kern_return_t result = IORegistryEntryCreateCFProperties(service, &properties, kCFAllocatorDefault, 0);
-    IOObjectRelease(service);
+    kern_return_t result = IORegistryEntryCreateCFProperties(batteryService, &properties, kCFAllocatorDefault, 0);
+    if (result != KERN_SUCCESS || !properties) { editorBatteryRelease(); batteryNextScan = now; }
     if (result == KERN_SUCCESS && properties) {
         int64_t voltage = 0, current = 0;
         int voltageValid = editorBatteryNumber(properties, CFSTR("Voltage"), &voltage);
@@ -2226,35 +2817,48 @@ static batterySample editorBatterySample(void) {
     }
     if (properties) CFRelease(properties);
 #elif defined(__linux__)
-    glob_t devices = {0};
-    if (glob("/sys/class/power_supply/*/type", 0, NULL, &devices) == 0) {
-        for (size_t i = 0; i < devices.gl_pathc; i++) {
-            const char *path = devices.gl_pathv[i];
-            char type[32], status[32];
-            if (!editorBatteryReadText(path, "type", type, sizeof(type)) || strcmp(type, "Battery") != 0) continue;
-            int64_t capacity, power, voltage, current;
-            if (!editorBatteryReadNumber(path, "capacity", &capacity) || capacity < 0 || capacity > 100) continue;
-            sample.percent = (int)capacity;
-            if (editorBatteryReadNumber(path, "power_now", &power)) {
-                sample.watts = (double)power / 1000000.0;
-                sample.powerValid = 1;
-            } else if (editorBatteryReadNumber(path, "voltage_now", &voltage) && voltage > 0 && editorBatteryReadNumber(path, "current_now", &current)) {
-                sample.watts = (double)voltage * (double)current / 1000000000000.0;
-                sample.powerValid = 1;
+    static char batteryPath[PATH_MAX];
+    static int64_t nextScan;
+    int64_t now = editorNowMs();
+    int64_t capacity;
+    if (*batteryPath && (!editorBatteryReadNumber(batteryPath, "capacity", &capacity) || capacity < 0 || capacity > 100)) {
+        batteryPath[0] = '\0'; nextScan = now;
+    }
+    if (!*batteryPath && now >= nextScan) {
+        nextScan = now + BATTERY_RESCAN_MS;
+        glob_t devices = {0};
+        if (glob("/sys/class/power_supply/*/type", 0, NULL, &devices) == 0) {
+            for (size_t i = 0; i < devices.gl_pathc; i++) {
+                const char *path = devices.gl_pathv[i];
+                char type[32];
+                if (strlen(path) >= sizeof(batteryPath) || !editorBatteryReadText(path, "type", type, sizeof(type)) || strcmp(type, "Battery")) continue;
+                if (!editorBatteryReadNumber(path, "capacity", &capacity) || capacity < 0 || capacity > 100) continue;
+                memcpy(batteryPath, path, strlen(path) + 1);
+                break;
             }
-            if (sample.powerValid) {
-                if (sample.watts < 0) sample.watts = -sample.watts;
-                if (editorBatteryReadText(path, "status", status, sizeof(status))) {
-                    if (strcmp(status, "Discharging") == 0) {
-                        sample.watts = -sample.watts;
-                        sample.directionKnown = 1;
-                    } else if (strcmp(status, "Charging") == 0) sample.directionKnown = 1;
-                }
+        }
+        globfree(&devices);
+    }
+    if (*batteryPath) {
+        const char *path = batteryPath;
+        char status[32];
+        int64_t power, voltage, current;
+        sample.percent = (int)capacity;
+        if (editorBatteryReadNumber(path, "power_now", &power)) {
+            sample.watts = (double)power / 1000000.0;
+            sample.powerValid = 1;
+        } else if (editorBatteryReadNumber(path, "voltage_now", &voltage) && voltage > 0 && editorBatteryReadNumber(path, "current_now", &current)) {
+            sample.watts = (double)voltage * (double)current / 1000000000000.0;
+            sample.powerValid = 1;
+        }
+        if (sample.powerValid) {
+            if (sample.watts < 0) sample.watts = -sample.watts;
+            if (editorBatteryReadText(path, "status", status, sizeof(status))) {
+                if (!strcmp(status, "Discharging")) { sample.watts = -sample.watts; sample.directionKnown = 1; }
+                else if (!strcmp(status, "Charging")) sample.directionKnown = 1;
             }
-            break;
         }
     }
-    globfree(&devices);
 #endif
     return sample;
 }
@@ -2417,6 +3021,7 @@ static void editorUpdateSystemStatus(void) {
     }
     int64_t tick = editorNowMs();
     if (nextStatusSample == 0 || tick >= nextStatusSample) {
+        if (signalPipe[0] >= 0) editorUpdateWindowSize();
         if (nextStatusSample == 0) nextStatusSample = tick;
         batterySample sample = editorBatterySample();
         editorUpdateResources();
@@ -2554,14 +3159,6 @@ static const struct fileIcon *editorFileIcon(const char *name) {
 }
 #endif
 
-static void editorUpdateTextBytes(void) {
-    E.textBytes = 0;
-    for (int i = 0; i < E.numrows; i++) {
-        const erow *row = &E.row[i];
-        E.textBytes += (size_t)row->size + (row->eol == EOL_CRLF ? 2u : row->eol == EOL_LF ? 1u : 0u);
-    }
-}
-
 static void editorFormatFileSize(char *buf, size_t capacity, size_t bytes) {
     static const char *const units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
     size_t unit = 0;
@@ -2632,6 +3229,8 @@ static void editorDrawStatusBar(struct abuf *ab) {
         modeStyle = E.hexEditing ? MOCHA_GREEN_BG MOCHA_DARK : MOCHA_MAUVE_BG MOCHA_DARK;
     } else if (E.mode == MODE_INSERT) {
         modeLabel = " INSERT "; modeStyle = MOCHA_GREEN_BG MOCHA_DARK;
+    } else if (E.mode == MODE_VISUAL) {
+        modeLabel = " VISUAL "; modeStyle = MOCHA_MAUVE_BG MOCHA_DARK;
     } else if (E.mode == MODE_SEARCH) {
         modeLabel = E.hexView ? " HEX SEARCH " : " SEARCH ";
         modeStyle = MOCHA_SEARCH_BG MOCHA_DARK;
@@ -2663,7 +3262,7 @@ static void editorDrawStatusBar(struct abuf *ab) {
     abAppend(ab, MOCHA_SURFACE_BG MOCHA_TEXT, sizeof(MOCHA_SURFACE_BG MOCHA_TEXT) - 1);
     editorDrawSpaces(ab, room - used);
     if (showPosition || showEncoding || showSize || showNew) {
-        abAppend(ab, MOCHA_FILE_INFO_BG MOCHA_TEXT, sizeof(MOCHA_FILE_INFO_BG MOCHA_TEXT) - 1);
+        abAppend(ab, MOCHA_FILE_INFO_BG MOCHA_LAVENDER, sizeof(MOCHA_FILE_INFO_BG MOCHA_LAVENDER) - 1);
     }
     if (showPosition) {
         editorDrawLabel(ab, position, (int)strlen(position));
@@ -2671,7 +3270,7 @@ static void editorDrawStatusBar(struct abuf *ab) {
     if (showEncoding) {
         if (!E.hexView && E.encodingCounts[ENCODING_INVALID] > 0) abAppend(ab, MOCHA_RED, sizeof(MOCHA_RED) - 1);
         editorDrawLabel(ab, encoding, (int)strlen(encoding));
-        abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
+        abAppend(ab, MOCHA_LAVENDER, sizeof(MOCHA_LAVENDER) - 1);
     }
     if (showSize) {
         editorDrawLabel(ab, fileSize, (int)strlen(fileSize));
@@ -2868,6 +3467,124 @@ static int editorSearchOffset(int *columns) {
     return offset;
 }
 
+static void editorQuit(int force);
+
+static void editorLeaderQuit(void) {
+    editorQuit(0);
+}
+
+typedef struct prefixBinding {
+    int prefix, key, textOnly;
+    const char *description;
+    const char *shortDescription;
+    void (*action)(void);
+} prefixBinding;
+
+static const prefixBinding prefixBindings[] = {
+    {' ', 'w', 0, "Save current buffer", "Save", editorSave},
+    {' ', 'q', 0, "Quit safely", "Quit", editorLeaderQuit},
+    {'d', 'd', 1, "Delete current line", "Delete line", editorDeleteCurrentLine}
+};
+
+static int editorPrefixBindingAvailable(const prefixBinding *binding, int prefix) {
+    return binding->prefix == prefix && E.mode == MODE_NORMAL && !E.hexEditing &&
+           (!binding->textOnly || (!E.hexView && E.filename));
+}
+
+static size_t editorPrefixCount(int prefix) {
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(prefixBindings) / sizeof(prefixBindings[0]); i++) {
+        if (editorPrefixBindingAvailable(&prefixBindings[i], prefix)) count++;
+    }
+    return count;
+}
+
+static int editorWhichKeyActive(void) {
+    return E.pendingPrefix && editorPrefixCount(E.pendingPrefix) ? E.pendingPrefix : 0;
+}
+
+static const prefixBinding *editorPrefixItem(size_t index) {
+    for (size_t i = 0; i < sizeof(prefixBindings) / sizeof(prefixBindings[0]); i++) {
+        if (editorPrefixBindingAvailable(&prefixBindings[i], E.pendingPrefix) && index-- == 0)
+            return &prefixBindings[i];
+    }
+    return NULL;
+}
+
+static int editorWhichKeyRows(void) {
+    if (!editorWhichKeyActive()) return 0;
+    int available = G.screenrows - 1;
+    int preferred = G.terminalrows / 5;
+    if (available <= 0) return 0;
+    if (preferred < 1) preferred = 1;
+    return available < preferred ? available : preferred;
+}
+
+typedef struct whichKeyLayout {
+    int rows, columns, width;
+    size_t capacity, pages, page;
+} whichKeyLayout;
+
+static whichKeyLayout editorWhichKeyLayout(int rows) {
+    whichKeyLayout layout = {0};
+    if (rows < 1 || G.screencols < 1) return layout;
+    size_t count = editorPrefixCount(E.pendingPrefix);
+    int columns = G.screencols / 28;
+    if (columns < 1) columns = 1;
+    int maxColumns = G.screencols / 7;
+    if (maxColumns < 1) maxColumns = 1;
+    size_t needed = (count + (size_t)rows - 1) / (size_t)rows;
+    if ((size_t)columns < needed) columns = needed < (size_t)maxColumns ? (int)needed : maxColumns;
+    if ((size_t)columns > count) columns = (int)count;
+    if (columns < 1) columns = 1;
+    layout.rows = rows;
+    layout.columns = columns;
+    layout.width = G.screencols / columns;
+    if (layout.width > 28) layout.width = 28;
+    layout.capacity = (size_t)rows * (size_t)columns;
+    layout.pages = (count + layout.capacity - 1) / layout.capacity;
+    layout.page = E.whichKeyPage < layout.pages ? E.whichKeyPage : (layout.pages ? layout.pages - 1 : 0);
+    return layout;
+}
+
+static void editorDrawWhichKeyItem(abuf *ab, size_t index, int width) {
+    if (width <= 0) return;
+    const prefixBinding *binding = editorPrefixItem(index);
+    if (!binding) return;
+    char key[2] = {(char)binding->key, '\0'};
+    abAppend(ab, MOCHA_MAUVE, sizeof(MOCHA_MAUVE) - 1);
+    editorDrawLabel(ab, key, 1);
+    if (width <= 2) { editorDrawSpaces(ab, width - 1); return; }
+    abAppend(ab, MOCHA_SUBTEXT " ", sizeof(MOCHA_SUBTEXT " ") - 1);
+    const char *description = width - 2 >= (int)strlen(binding->description) ? binding->description : binding->shortDescription;
+    int used = editorDrawLabel(ab, description, width - 2);
+    editorDrawSpaces(ab, width - 2 - used);
+}
+
+static void editorDrawWhichKeyLine(abuf *ab, whichKeyLayout layout, int row) {
+    size_t first = layout.page * layout.capacity + (size_t)row * (size_t)layout.columns;
+    for (int col = 0; col < layout.columns && first + (size_t)col < editorPrefixCount(E.pendingPrefix); col++) {
+        editorDrawWhichKeyItem(ab, first + (size_t)col, layout.width);
+    }
+}
+
+static void editorDrawWhichKeyCompact(abuf *ab) {
+    editorDrawWhichKeyLine(ab, editorWhichKeyLayout(1), 0);
+}
+
+static void editorDrawWhichKey(abuf *ab) {
+    int rows = editorWhichKeyRows();
+    if (!rows) return;
+    int first = G.screenrows + 2 - rows;
+    whichKeyLayout layout = editorWhichKeyLayout(rows);
+    for (int i = 0; i < rows; i++) {
+        editorPosition(ab, first + i, 1);
+        abAppend(ab, MOCHA_FILE_INFO_BG MOCHA_TEXT "\x1b[2K", sizeof(MOCHA_FILE_INFO_BG MOCHA_TEXT "\x1b[2K") - 1);
+        editorDrawWhichKeyLine(ab, layout, i);
+    }
+    abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);
+}
+
 static void editorDrawMessageBar(struct abuf *ab) {
     abAppend(ab, MOCHA_MANTLE_BG MOCHA_SUBTEXT, sizeof(MOCHA_MANTLE_BG MOCHA_SUBTEXT) - 1);
     abAppend(ab, "\x1b[K", 3);
@@ -2883,6 +3600,8 @@ static void editorDrawMessageBar(struct abuf *ab) {
         int columns;
         int offset = editorCommandOffset(&columns);
         editorDrawLabel(ab, E.command + offset, columns);
+    } else if (editorWhichKeyActive() && !editorWhichKeyRows()) {
+        editorDrawWhichKeyCompact(ab);
     } else if (time(NULL) - E.statusmsg_time < 5) {
         editorDrawLabel(ab, E.statusmsg, G.screencols);
     }
@@ -2909,7 +3628,87 @@ static void editorHexMatchStyles(size_t base, int cols, unsigned char styles[16]
     }
 }
 
-static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {
+static int editorHexDecodeAt(size_t pos, int *cp) {
+    if (pos >= E.hexLen) { *cp = -1; return 0; }
+    size_t remain = E.hexLen - pos;
+    return utf8Decode((const char *)E.hexData + pos, remain > 4 ? 4 : (int)remain, cp);
+}
+
+static int editorHexContinuation(size_t pos) {
+    if ((E.hexData[pos] & 0xc0) != 0x80) return 0;
+    for (size_t back = 1; back <= 3 && back <= pos; back++) {
+        unsigned char c = E.hexData[pos - back];
+        if ((c & 0xc0) == 0x80) continue;
+        int cp;
+        int n = editorHexDecodeAt(pos - back, &cp);
+        return cp >= 0 && (size_t)n > back;
+    }
+    return 0;
+}
+
+static void editorHexPreviewStyle(abuf *ab, size_t base, int first, int count,
+                                  const unsigned char styles[16], const char *fg, const char *bg, const char **lastColor) {
+    unsigned char style = 0;
+    for (int j = first; j < first + count; j++) {
+        if (styles[j] > style) style = styles[j];
+        if (base + (size_t)j < E.hexLen && E.hexPos == base + (size_t)j) style = 2;
+    }
+    const char *color = style == 2 ? MOCHA_CURRENT_MATCH_BG MOCHA_DARK :
+                        style == 1 ? MOCHA_SEARCH_BG MOCHA_DARK : fg;
+    if (*lastColor != color) {
+        abAppend(ab, bg, strlen(bg));
+        abAppend(ab, color, strlen(color));
+        *lastColor = color;
+    }
+}
+
+static void editorDrawHexAscii(abuf *ab, size_t base, int cols,
+                               const unsigned char styles[16], const char *bg) {
+    const char *lastColor = NULL;
+    for (int j = 0; j < cols; j++) {
+        size_t pos = base + (size_t)j;
+        unsigned char c = pos < E.hexLen ? E.hexData[pos] : 0;
+        char display = pos >= E.hexLen ? ' ' : c >= 32 && c <= 126 ? (char)c : '.';
+        editorHexPreviewStyle(ab, base, j, 1, styles, MOCHA_SUBTEXT, bg, &lastColor);
+        abAppend(ab, &display, 1);
+    }
+    abAppend(ab, bg, strlen(bg));
+}
+
+static void editorDrawHexPreview(abuf *ab, size_t base, int cols,
+                                 const unsigned char styles[16], const char *bg) {
+    const char *lastColor = NULL;
+    for (int j = 0; j < cols;) {
+        size_t pos = base + (size_t)j;
+        if (pos >= E.hexLen) {
+            editorHexPreviewStyle(ab, base, j, 1, styles, MOCHA_SUBTEXT, bg, &lastColor);
+            abAppend(ab, " ", 1);
+            j++;
+            continue;
+        }
+        int cp;
+        int n = editorHexDecodeAt(pos, &cp);
+        int width = cp < 0 ? -1 : utf8Width(cp);
+        if (cp == 0x2028 || cp == 0x2029) width = -1;
+        if (cp >= 0 && width > 0 && width <= n && n <= cols - j) {
+            editorHexPreviewStyle(ab, base, j, n, styles, n == 1 ? MOCHA_SUBTEXT : MOCHA_PEACH, bg, &lastColor);
+            abAppend(ab, (const char *)E.hexData + pos, (size_t)n);
+            for (int k = width; k < n; k++) {
+                editorHexPreviewStyle(ab, base, j + k, 1, styles, MOCHA_SUBTEXT, bg, &lastColor);
+                abAppend(ab, " ", 1);
+            }
+            j += n;
+        } else {
+            const char *fg = cp < 0 && !editorHexContinuation(pos) ? MOCHA_RED : MOCHA_OVERLAY;
+            editorHexPreviewStyle(ab, base, j, 1, styles, fg, bg, &lastColor);
+            abAppend(ab, ".", 1);
+            j++;
+        }
+    }
+    abAppend(ab, bg, strlen(bg));
+}
+
+static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int preview) {
     editorPosition(ab, 2, 1);
     abAppend(ab, MOCHA_EDITOR_STYLE MOCHA_SURFACE_BG "\x1b[K", sizeof(MOCHA_EDITOR_STYLE MOCHA_SURFACE_BG "\x1b[K") - 1);
     if (prefix) {
@@ -2929,35 +3728,38 @@ static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {
         abAppend(ab, MOCHA_SURFACE_BG, sizeof(MOCHA_SURFACE_BG) - 1);
         if (remain >= 3) abAppend(ab, " ", 1);
     }
-    if (ascii) {
+    if (preview) {
         abAppend(ab, " ", 1);
         abAppend(ab, MOCHA_GREEN, sizeof(MOCHA_GREEN) - 1);
-        const char *label = cols >= 5 ? "ASCII" : cols >= 3 ? "ASC" : "A";
+        const char *label = E.hexUtf8Preview ?
+            (cols >= 5 ? "UTF-8" : cols >= 3 ? "UTF8" : "U") :
+            (cols >= 5 ? "ASCII" : cols >= 3 ? "ASC" : "A");
         abAppend(ab, label, strlen(label));
     }
 }
 
 static void editorDrawHexRows(abuf *ab) {
     int cols = editorHexColumns(), prefix = editorHexPrefix();
-    int ascii = G.screencols >= prefix + 4 * cols + 2;
+    int preview = G.screencols >= prefix + 4 * cols + 2;
     size_t last = E.hexLen / (size_t)cols;
-    editorDrawHexHeader(ab, cols, prefix, ascii);
+    editorDrawHexHeader(ab, cols, prefix, preview);
     for (int y = 0; y < editorHexHeight(); y++) {
-        editorPosition(ab, y + 3, 1);
-        abAppend(ab, MOCHA_EDITOR_STYLE "\x1b[K", sizeof(MOCHA_EDITOR_STYLE "\x1b[K") - 1);
-        if ((size_t)y > last - E.hexTop) continue;
+        abuf *row = &renderScratch; row->len = 0;
+        abAppend(row, MOCHA_EDITOR_STYLE "\x1b[K", sizeof(MOCHA_EDITOR_STYLE "\x1b[K") - 1);
+        if ((size_t)y > last - E.hexTop) { editorRenderRow(ab, y + 2, row); continue; }
         size_t base = (E.hexTop + (size_t)y) * (size_t)cols;
         unsigned char styles[16] = {0};
         editorHexMatchStyles(base, cols, styles);
         const char *bg = E.hexPos / (size_t)cols == base / (size_t)cols ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;
-        abAppend(ab, bg, strlen(bg));
-        abAppend(ab, "\x1b[K", 3);
+        abAppend(row, bg, strlen(bg));
+        abAppend(row, "\x1b[K", 3);
         if (prefix) {
             char addr[32];
             snprintf(addr, sizeof(addr), "%0*zX  ", editorHexAddressWidth(), base);
-            abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);
-            abAppend(ab, addr, strlen(addr));
+            abAppend(row, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);
+            abAppend(row, addr, strlen(addr));
         }
+        const char *lastFG = NULL;
         for (int j = 0; j < cols; j++) {
             int remain = G.screencols - prefix - 3 * j;
             if (remain <= 0) break;
@@ -2972,39 +3774,37 @@ static void editorDrawHexRows(abuf *ab) {
             else if ((size_t)j == E.hexLen - base) memcpy(value, "--", 2);
             if (selected && E.hexNibble >= 0) { value[0] = "0123456789ABCDEF"[E.hexNibble]; value[1] = real ? value[1] : '_'; }
             const char *style = selected || styles[j] == 2 ? MOCHA_CURRENT_MATCH_BG MOCHA_DARK : styles[j] == 1 ? MOCHA_SEARCH_BG MOCHA_DARK : MOCHA_TEXT;
-            abAppend(ab, bg, strlen(bg));
-            abAppend(ab, style, strlen(style));
-            abAppend(ab, value, remain >= 2 ? 2 : 1);
-            abAppend(ab, bg, strlen(bg));
-            if (remain >= 3) abAppend(ab, " ", 1);
+            if (style != lastFG) abAppend(row, style, strlen(style));
+            abAppend(row, value, remain >= 2 ? 2 : 1);
+            if (selected || styles[j]) { abAppend(row, bg, strlen(bg)); lastFG = NULL; }
+            else lastFG = style;
+            if (remain >= 3) abAppend(row, " ", 1);
         }
-        if (ascii) {
-            abAppend(ab, MOCHA_OVERLAY "|", sizeof(MOCHA_OVERLAY "|") - 1);
-            for (int j = 0; j < cols; j++) {
-                int real = (size_t)j < E.hexLen - base;
-                unsigned char c = real ? E.hexData[base + (size_t)j] : 0;
-                char display = real ? (c >= 32 && c <= 126 ? (char)c : '.') : ' ';
-                const char *style = (real && E.hexPos >= base && E.hexPos - base == (size_t)j) || styles[j] == 2 ? MOCHA_CURRENT_MATCH_BG MOCHA_DARK : styles[j] == 1 ? MOCHA_SEARCH_BG MOCHA_DARK : MOCHA_SUBTEXT;
-                abAppend(ab, style, strlen(style));
-                abAppend(ab, &display, 1);
-                abAppend(ab, bg, strlen(bg));
-            }
-            abAppend(ab, MOCHA_OVERLAY "|", sizeof(MOCHA_OVERLAY "|") - 1);
+        if (preview) {
+            abAppend(row, MOCHA_OVERLAY "|", sizeof(MOCHA_OVERLAY "|") - 1);
+            if (E.hexUtf8Preview) editorDrawHexPreview(row, base, cols, styles, bg);
+            else editorDrawHexAscii(row, base, cols, styles, bg);
+            abAppend(row, MOCHA_OVERLAY "|", sizeof(MOCHA_OVERLAY "|") - 1);
         }
+        editorRenderRow(ab, y + 2, row);
     }
 }
 
 static void editorRefreshHex(abuf *ab) {
     static char clock[16], battery[16], power[24];
     static unsigned resourceRevision;
-    static int direction, messageVisible;
+    static int direction, messageVisible, oldWhichKey;
+    int whichKey = editorWhichKeyActive();
+    int whichChanged = whichKey != oldWhichKey;
     int visible = time(NULL) - E.statusmsg_time < 5;
-    if (!screenChanged && !E.hexChanged && !editorTabNeedsDraw() && resourceRevision == G.resourceRevision && visible == messageVisible && direction == G.powerDirection && !strcmp(clock, G.clockText) && !strcmp(battery, G.batteryText) && !strcmp(power, G.powerText)) return;
+    if (!screenChanged && !E.hexChanged && !whichChanged && !editorTabNeedsDraw() && resourceRevision == G.resourceRevision && visible == messageVisible && direction == G.powerDirection && !strcmp(clock, G.clockText) && !strcmp(battery, G.batteryText) && !strcmp(power, G.powerText)) return;
     editorHexScroll();
     abAppend(ab, "\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE, sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE) - 1);
     if (screenChanged) abAppend(ab, "\x1b[2J", 4);
     if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(ab);
-    if (screenChanged || E.hexChanged) editorDrawHexRows(ab);
+    if (screenChanged || whichChanged) editorRenderInvalidate();
+    if (screenChanged || E.hexChanged || (whichChanged && !whichKey)) editorDrawHexRows(ab);
+    if (whichKey && (whichChanged || screenChanged || E.hexChanged)) { editorDrawWhichKey(ab); editorRenderInvalidate(); }
     editorPosition(ab, G.screenrows + 2, 1);
     editorDrawStatusBar(ab);
     editorPosition(ab, G.screenrows + 3, 1);
@@ -3034,7 +3834,7 @@ static void editorRefreshHex(abuf *ab) {
     snprintf(battery, sizeof(battery), "%s", G.batteryText);
     snprintf(power, sizeof(power), "%s", G.powerText);
     resourceRevision = G.resourceRevision;
-    direction = G.powerDirection; messageVisible = visible;
+    direction = G.powerDirection; messageVisible = visible; oldWhichKey = whichKey;
 }
 
 static void editorRefreshScreen(void) {
@@ -3042,7 +3842,8 @@ static void editorRefreshScreen(void) {
     static int oldRowoff = -1, oldColoff = -1;
     static int oldCy = -1, oldRx = -1, oldRows = -1;
     static int oldDirty = -1, oldNew = -1, oldSyntax = -1;
-    static int oldMode = -1;
+    static int oldMode = -1, oldWhichKey;
+    static visualRange oldVisual;
     static char oldClock[sizeof(G.clockText)] = "";
     static char oldBattery[sizeof(G.batteryText)] = "";
     static char oldPower[sizeof(G.powerText)] = "";
@@ -3051,7 +3852,7 @@ static void editorRefreshScreen(void) {
     static const char *oldEncoding = "";
     static char oldMessage[sizeof(E.command)] = "";
     editorUpdateSystemStatus();
-    editorUpdateWindowSize();
+    editorCheckExternalFiles();
     if (G.terminalrows == 0 || G.screencols == 0) return;
     ab.len = 0;
     if (G.screenrows == 0 || (E.hexView && editorHexHeight() == 0)) {
@@ -3071,43 +3872,48 @@ static void editorRefreshScreen(void) {
     if (E.hexView) { editorRefreshHex(&ab); return; }
     const char *encoding = editorEncodingName();
     int textChanged = E.syntaxDirty;
-    size_t previousBytes = E.textBytes;
-    if (textChanged) editorUpdateTextBytes();
+    static size_t previousBytes;
     editorScroll();
     indentScope oldGuide = E.guide;
     editorUpdateSyntax();
     editorGuideUpdate(textChanged || screenChanged, editorNowMs());
     int guideChanged = oldGuide.reveal != E.guide.reveal || oldGuide.first != E.guide.first || oldGuide.end != E.guide.end || oldGuide.column != E.guide.column || oldGuide.phase != E.guide.phase;
     if (textChanged && E.mode != MODE_SEARCH) E.matchY = E.matchX = -1;
-    int full = screenChanged || textChanged || E.searchChanged || oldColoff != E.coloff || oldRowoff < 0;
+    int whichKey = editorWhichKeyActive();
+    int whichChanged = whichKey != oldWhichKey;
+    int full = screenChanged || textChanged || E.searchChanged || oldColoff != E.coloff || oldRowoff < 0 || (whichChanged && !whichKey);
     int delta = full ? 0 : E.rowoff - oldRowoff;
     if (delta >= G.screenrows || delta <= -G.screenrows) full = 1;
     int syntax = E.parser != NULL && !E.syntaxLimited;
+    visualRange visual = editorVisualRange();
+    int visualChanged = editorVisualChanged(oldVisual, visual);
     int modeChanged = oldMode != (int)E.mode;
     int statusChanged = screenChanged || oldResourceRevision != G.resourceRevision || previousBytes != E.textBytes || modeChanged || oldCy != E.cy || oldRx != E.rx || oldRows != E.numrows || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
         strcmp(oldClock, G.clockText) != 0 || strcmp(oldBattery, G.batteryText) != 0 || strcmp(oldPower, G.powerText) != 0 || oldPowerDirection != G.powerDirection || strcmp(oldEncoding, encoding) != 0;
     const char *message = E.mode == MODE_SEARCH ? E.search : E.mode == MODE_COMMAND ? E.command : (time(NULL) - E.statusmsg_time < 5 ? E.statusmsg : "");
-    int messageChanged = screenChanged || modeChanged || strcmp(oldMessage, message) != 0;
+    int messageChanged = screenChanged || modeChanged || whichChanged || strcmp(oldMessage, message) != 0;
     int cursorVisible = E.mode == MODE_SEARCH || E.mode == MODE_COMMAND || (E.cy >= E.rowoff && E.cy - E.rowoff < G.screenrows && E.rx >= E.coloff && E.rx - E.coloff < G.screencols);
     int cursorChanged = oldCy != E.cy || oldRx != E.rx || oldRowoff != E.rowoff || oldColoff != E.coloff;
-    if (!full && !delta && !statusChanged && !messageChanged && !cursorChanged && !guideChanged && !editorTabNeedsDraw()) return;
+    if (!full && !delta && !statusChanged && !messageChanged && !cursorChanged && !guideChanged && !visualChanged && !whichChanged && !editorTabNeedsDraw()) return;
     abAppend(&ab, "\x1b[?2026h", 8);
     abAppend(&ab, "\x1b[?25l", 6);
     abAppend(&ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);
     if (screenChanged) abAppend(&ab, "\x1b[2J", 4);
     if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(&ab);
+    if (screenChanged || whichChanged) editorRenderInvalidate();
     if (full) editorDrawRows(&ab, 0, G.screenrows);
     else {
         if (delta) editorDrawScroll(&ab, delta);
-        if (oldCy != E.cy || guideChanged) {
+        if (oldCy != E.cy || guideChanged || visualChanged) {
             int first = delta < 0 ? -delta : 0;
             int end = delta > 0 ? G.screenrows - delta : G.screenrows;
             for (int y = first; y < end; y++) {
                 int fileY = y + E.rowoff;
-                if ((oldCy != E.cy && (fileY == oldCy || fileY == E.cy)) || editorGuideRowChanged(&oldGuide, &E.guide, fileY)) editorDrawRows(&ab, y, y + 1);
+                if ((oldCy != E.cy && (fileY == oldCy || fileY == E.cy)) || editorGuideRowChanged(&oldGuide, &E.guide, fileY) || (visualChanged && editorVisualRowChanged(oldVisual, visual, fileY))) editorDrawRows(&ab, y, y + 1);
             }
         }
     }
+    if (whichKey && (whichChanged || full || delta || cursorChanged || guideChanged || visualChanged)) { editorDrawWhichKey(&ab); editorRenderInvalidate(); }
     if (statusChanged) {
         editorPosition(&ab, G.screenrows + 2, 1);
         editorDrawStatusBar(&ab);
@@ -3129,10 +3935,10 @@ static void editorRefreshScreen(void) {
         editorPosition(&ab, G.screenrows + 3, col);
     } else if (cursorVisible) editorPosition(&ab, E.cy - E.rowoff + 2, E.rx - E.coloff + 1);
     if (modeChanged || screenChanged) {
-        const char *style = E.mode == MODE_NORMAL ? "\x1b[2 q" : "\x1b[6 q";
+        const char *style = E.mode == MODE_NORMAL || E.mode == MODE_VISUAL ? "\x1b[2 q" : "\x1b[6 q";
         abAppend(&ab, style, strlen(style));
     }
-    if (cursorVisible) abAppend(&ab, "\x1b[?25h", 6);
+    if (cursorVisible && !whichKey) abAppend(&ab, "\x1b[?25h", 6);
     abAppend(&ab, "\x1b[?2026l", 8);
     writeAll(ab.b, ab.len);
     screenChanged = 0;
@@ -3142,10 +3948,13 @@ static void editorRefreshScreen(void) {
     oldCy = E.cy;
     oldRx = E.rx;
     oldRows = E.numrows;
+    previousBytes = E.textBytes;
     oldDirty = E.dirty;
     oldNew = E.newfile;
     oldSyntax = syntax;
     oldMode = (int)E.mode;
+    oldWhichKey = whichKey;
+    oldVisual = visual;
     snprintf(oldClock, sizeof(oldClock), "%s", G.clockText);
     snprintf(oldBattery, sizeof(oldBattery), "%s", G.batteryText);
     snprintf(oldPower, sizeof(oldPower), "%s", G.powerText);
@@ -3231,6 +4040,31 @@ static void editorQuit(int force) {
         }
     }
     exit(EXIT_SUCCESS);
+}
+
+static int editorProcessPrefixKey(int ch) {
+    int prefix = editorWhichKeyActive();
+    if (prefix) {
+        for (size_t i = 0; i < sizeof(prefixBindings) / sizeof(prefixBindings[0]); i++) {
+            const prefixBinding *binding = &prefixBindings[i];
+            if (binding->key != ch || !editorPrefixBindingAvailable(binding, prefix)) continue;
+            E.pendingPrefix = 0;
+            E.whichKeyPage = 0;
+            binding->action();
+            return 1;
+        }
+        if (prefix == ' ' && ch == ' ') return 1;
+        E.pendingPrefix = 0;
+        E.whichKeyPage = 0;
+        return 1;
+    }
+    E.pendingPrefix = 0;
+    if (editorPrefixCount(ch)) {
+        E.whichKeyPage = 0;
+        E.pendingPrefix = ch;
+        return 1;
+    }
+    return 0;
 }
 
 static void editorResetCommand(void) {
@@ -3508,7 +4342,7 @@ static void editorHexBeginSearch(void) {
     E.hexPreviousSearchLen = E.hexSearchLen;
     E.hexSearchStart = E.hexPos; E.hexSearchTop = E.hexTop;
     E.hexSearchLen = 0; E.hexSearch[0] = '\0';
-    E.hexEditing = 0; E.hexNibble = -1; E.leaderPending = 0;
+    E.hexEditing = 0; E.hexNibble = -1; E.pendingPrefix = 0;
     E.mode = MODE_SEARCH;
     editorHexSearchUpdate();
 }
@@ -3551,8 +4385,8 @@ static void editorProcessHexKey(int ch) {
     E.hexChanged = 1;
     if (E.mode == MODE_SEARCH) { editorProcessHexSearchKey(ch); return; }
     if (E.mode == MODE_COMMAND) { editorProcessCommandKey(ch); return; }
-    if (ch == '\x1b') { E.hexEditing = 0; E.hexNibble = -1; E.leaderPending = 0; return; }
-    if (ch == ':') { E.hexEditing = 0; E.hexNibble = -1; E.leaderPending = 0; editorResetCommand(); E.mode = MODE_COMMAND; return; }
+    if (ch == '\x1b') { E.hexEditing = 0; E.hexNibble = -1; E.pendingPrefix = 0; return; }
+    if (ch == ':') { E.hexEditing = 0; E.hexNibble = -1; E.pendingPrefix = 0; editorResetCommand(); E.mode = MODE_COMMAND; return; }
     size_t cols = (size_t)editorHexColumns();
     if (ch == ARROW_LEFT) { editorHexMove(1, 0); return; }
     if (ch == ARROW_RIGHT) { editorHexMove(1, 1); return; }
@@ -3588,12 +4422,7 @@ static void editorProcessHexKey(int ch) {
         E.hexPos++; E.hexNibble = -1;
         return;
     }
-    if (E.leaderPending) {
-        E.leaderPending = 0;
-        if (ch == 'w') { editorSave(); return; }
-        if (ch == 'q') { editorQuit(0); return; }
-    }
-    if (ch == ' ') { E.leaderPending = 1; return; }
+    if (ch == 's') { E.hexUtf8Preview = !E.hexUtf8Preview; return; }
     if (ch == '/') { editorHexBeginSearch(); return; }
     if (ch == 'n' || ch == 'N') {
         if (E.hexPatternLen && !editorHexSearchJump(E.hexPos, ch == 'n', 0)) editorSetStatusMessage(" Pattern not found");
@@ -3610,9 +4439,10 @@ static void editorProcessHexKey(int ch) {
 static void editorActivateBuffer(size_t index) {
     if (index >= bufferCount) return;
     if (activeIndex != index) {
-        E.leaderPending = 0;
+        E.pendingPrefix = 0;
         activeIndex = index; activeBuffer = buffers[index];
         screenChanged = 1;
+        if (E.externalNotice) editorExternalNotice(E.externalNotice);
     }
     editorEnsureTabVisible();
     tabDirty = 1;
@@ -3643,10 +4473,264 @@ static void editorTabMouse(int ch) {
     }
 }
 
+extern char **environ;
+
+typedef struct clipboardSource {
+    visualRange range;
+    const char *bytes;
+    size_t len;
+    int newline;
+} clipboardSource;
+
+static void editorReapClipboard(void) {
+    for (size_t i = 0; i < clipboardReapCount;) {
+        pid_t result = waitpid(clipboardReap[i], NULL, WNOHANG);
+        if (result > 0 || (result < 0 && errno == ECHILD)) clipboardReap[i] = clipboardReap[--clipboardReapCount];
+        else i++;
+    }
+}
+
+static int editorClipboardTimeLeft(int64_t deadline) {
+    int64_t left = deadline - editorNowMs();
+    return left > 0 && !stopSignal ? (int)left : 0;
+}
+
+static int editorClipboardSend(int fd, const char *data, size_t len, int64_t deadline) {
+    while (len) {
+        int left = editorClipboardTimeLeft(deadline);
+        if (!left) return -1;
+        size_t count = len > 65536 ? 65536 : len;
+        ssize_t n = write(fd, data, count);
+        if (n > 0) { data += n; len -= (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = {fd, POLLOUT, 0};
+            int ready = poll(&p, 1, left);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready > 0 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLHUP | POLLNVAL))) continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int editorClipboardCopy(char *const argv[], clipboardSource source, int64_t deadline) {
+    editorReapClipboard();
+    if (clipboardReapCount == sizeof(clipboardReap) / sizeof(clipboardReap[0]) || !editorClipboardTimeLeft(deadline)) return -1;
+    int fd[2];
+    if (pipe(fd) < 0) return -1;
+    if (fcntl(fd[1], F_SETFL, O_NONBLOCK) < 0 || fcntl(fd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd[0]); close(fd[1]); return -1;
+    }
+    posix_spawn_file_actions_t actions;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err) { close(fd[0]); close(fd[1]); return -1; }
+    posix_spawnattr_t attr;
+    err = posix_spawnattr_init(&attr);
+    if (err) { posix_spawn_file_actions_destroy(&actions); close(fd[0]); close(fd[1]); return -1; }
+    err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+    if (!err) err = posix_spawnattr_setpgroup(&attr, 0);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, fd[0], STDIN_FILENO);
+    if (!err) err = posix_spawn_file_actions_addclose(&actions, fd[0]);
+    if (!err) err = posix_spawn_file_actions_addclose(&actions, fd[1]);
+    if (!err) err = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!err) err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid;
+    if (!err) err = posix_spawnp(&pid, argv[0], &actions, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    close(fd[0]);
+    if (err) { close(fd[1]); return -1; }
+    int result = 0;
+    if (source.range.active) {
+        visualRange range = source.range;
+        for (int y = range.firstY; y < E.numrows && y <= range.lastY; y++) {
+            int first, end, newline;
+            if (!editorVisualRow(range, y, &first, &end, &newline)) continue;
+            if (editorClipboardSend(fd[1], E.row[y].chars + first, (size_t)(end - first), deadline) < 0 ||
+                (newline && editorClipboardSend(fd[1], "\n", 1, deadline) < 0)) { result = -1; break; }
+        }
+    } else if (editorClipboardSend(fd[1], source.bytes, source.len, deadline) < 0 ||
+               (source.newline && editorClipboardSend(fd[1], "\n", 1, deadline) < 0)) result = -1;
+    close(fd[1]);
+    int status;
+    for (;;) {
+        pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) return result == 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -1;
+        if (waited < 0 && errno != EINTR) return -1;
+        int left = editorClipboardTimeLeft(deadline);
+        if (result < 0 || !left) break;
+        (void)poll(NULL, 0, left > 4 ? 4 : left);
+    }
+    (void)kill(-pid, SIGKILL);
+    (void)kill(pid, SIGKILL);
+    clipboardReap[clipboardReapCount++] = pid;
+    editorReapClipboard();
+    return -1;
+}
+
+static int editorClipboardWrite(clipboardSource source) {
+    int result = -1;
+    int64_t deadline = editorNowMs() + CLIPBOARD_TIMEOUT_MS;
+#if defined(__APPLE__)
+    char *argv[] = {"/usr/bin/pbcopy", NULL};
+    result = editorClipboardCopy(argv, source, deadline);
+#elif defined(__linux__)
+    const char *wayland = getenv("WAYLAND_DISPLAY"), *display = getenv("DISPLAY");
+    if (wayland && *wayland) {
+        char *argv[] = {"wl-copy", "--type", "text/plain;charset=utf-8", NULL};
+        result = editorClipboardCopy(argv, source, deadline);
+    }
+    if (result < 0 && display && *display && editorClipboardTimeLeft(deadline)) {
+        char *xclip[] = {"xclip", "-selection", "clipboard", "-in", NULL};
+        char *xsel[] = {"xsel", "--clipboard", "--input", NULL};
+        result = editorClipboardCopy(xclip, source, deadline);
+        if (result < 0) result = editorClipboardCopy(xsel, source, deadline);
+    }
+#endif
+    return result;
+}
+
+static void editorCopyDeleted(const char *bytes, size_t len, int newline) {
+    if (!len && !newline) return;
+    if (editorClipboardWrite((clipboardSource){.bytes = bytes, .len = len, .newline = newline}) < 0)
+        editorSetStatusMessage(" Deleted; clipboard unavailable");
+}
+
+static void editorVisualYank(void) {
+    visualRange range = editorVisualRange();
+    int first, end, newline;
+    if (range.firstY == range.lastY && !editorVisualRow(range, range.firstY, &first, &end, &newline)) {
+        editorSetStatusMessage(" Nothing selected"); return;
+    }
+    if (editorClipboardWrite((clipboardSource){.range = range}) < 0) {
+        editorSetStatusMessage(" Clipboard unavailable: pbcopy / wl-copy / xclip / xsel"); return;
+    }
+    E.mode = MODE_NORMAL;
+    editorSetStatusMessage(" Copied to system clipboard");
+}
+
+static void editorVisualDelete(void) {
+    visualRange range = editorVisualRange();
+    if (!range.active || range.firstY >= E.numrows) return;
+    int startY = range.firstY, startX = range.firstX;
+    int endY = range.lastY, endX, first, newline;
+    if (endY >= E.numrows) {
+        endY = E.numrows - 1;
+        endX = E.row[endY].size;
+        newline = E.row[endY].eol != EOL_NONE;
+    } else {
+        editorVisualRow(range, endY, &first, &endX, &newline);
+    }
+    if (startY == endY && startX == endX && !newline) return;
+    int finalNewline = newline && endY == E.numrows - 1;
+    if (newline && !finalNewline) { endY++; endX = 0; }
+    erow *head = &E.row[startY], *tail = &E.row[endY];
+    size_t suffix = (size_t)(tail->size - endX);
+    if (suffix > (size_t)((INT_MAX - 1) / TAB_STOP - startX)) {
+        editorSetStatusMessage(" Selection deletion would make line too long");
+        return;
+    }
+    int eol = finalNewline ? EOL_NONE : tail->eol;
+    if (editorClipboardWrite((clipboardSource){.range = range}) < 0)
+        editorSetStatusMessage(" Deleted; clipboard unavailable");
+    if (E.parser) {
+        uint64_t removed = (uint64_t)endX;
+        for (int y = startY; y < endY; y++) removed += (uint64_t)E.row[y].size + 1;
+        removed -= (uint64_t)startX;
+        if (removed > UINT32_MAX) editorSyntaxResetTree();
+        else if (removed) editorSyntaxBeforeEdit(startY, startX, (uint32_t)removed, 0,
+            (TSPoint){(uint32_t)endY, (uint32_t)endX},
+            (TSPoint){(uint32_t)startY, (uint32_t)startX});
+    }
+    editorReserveChars(head, (size_t)startX + suffix + 1);
+    memmove(head->chars + startX, tail->chars + endX, suffix);
+    head->size = startX + (int)suffix;
+    head->chars[head->size] = '\0';
+    editorSetRowEol(head, eol);
+    editorUpdateRow(head);
+    for (int y = startY + 1; y <= endY; y++) {
+        E.textBytes -= E.row[y].countedBytes;
+        E.syntaxBytes -= (size_t)E.row[y].countedSize + 1;
+        E.encodingCounts[E.row[y].encoding]--;
+        editorFreeRow(&E.row[y]);
+    }
+    if (endY > startY) {
+        memmove(E.row + startY + 1, E.row + endY + 1, (size_t)(E.numrows - endY - 1) * sizeof(erow));
+        E.numrows -= endY - startY;
+    }
+    E.cy = startY;
+    E.cx = editorRowBoundary(head, startX);
+    E.dirty = 1;
+    E.mode = MODE_NORMAL;
+}
+
+static void editorOpenBelow(void) {
+    if (E.cy >= E.numrows) {
+        editorInsertNewline();
+    } else {
+        erow *row = &E.row[E.cy];
+        int indent = editorIndentWidth(row);
+        int end = row->size;
+        while (end > 0 && (row->chars[end - 1] == ' ' || row->chars[end - 1] == '\t')) end--;
+        E.cx = row->size;
+        if (end > 0 && E.syntaxLanguage == SYNTAX_C && E.parser &&
+            strchr("{([", row->chars[end - 1]) && editorSyntaxContext() == 0 &&
+            indent <= (INT_MAX - 1) / TAB_STOP - TAB_STOP) indent += TAB_STOP;
+        if (indent > (INT_MAX - 1) / TAB_STOP) indent = 0;
+        int eol = row->eol;
+        if (eol == EOL_NONE) editorSetRowEol(row, E.eol);
+        editorInsertRow(E.cy + 1, "", 0);
+        E.cy++;
+        E.cx = 0;
+        editorSetRowEol(&E.row[E.cy], eol == EOL_NONE ? EOL_NONE : E.eol);
+        editorInsertIndent(indent);
+        E.dirty = 1;
+    }
+    E.mode = MODE_INSERT;
+}
+
 static void editorProcessKeypress(int ch) {
-    if (ch == PASTE_BEGIN) { pasteActive = 1; pasteCR = 0; return; }
+    static int mouseSelecting, pressX, pressY, anchorX, anchorY;
+    if (ch == MOUSE_DRAG || ch == MOUSE_RELEASE) {
+        if (!pasteActive && mouseHeld && !E.hexView && E.filename &&
+            (E.mode == MODE_NORMAL || E.mode == MODE_INSERT || E.mode == MODE_VISUAL) &&
+            !screenChanged && G.mousey >= 2 && G.mousey <= G.screenrows + 1 &&
+            G.mousex >= 1 && G.mousex <= G.screencols &&
+            (mouseSelecting || G.mousex != pressX || G.mousey != pressY)) {
+            E.visualX = anchorX; E.visualY = anchorY;
+            E.mode = MODE_VISUAL;
+            E.pendingPrefix = 0;
+            mouseSelecting = 1;
+            editorMouseClick();
+        }
+        if (ch == MOUSE_RELEASE) mouseHeld = mouseSelecting = 0;
+        return;
+    }
+    mouseHeld = mouseSelecting = 0;
+    if (ch == PASTE_BEGIN) { E.pendingPrefix = 0; pasteActive = 1; pasteCR = 0; return; }
     if (ch == PASTE_END) { pasteActive = 0; pasteCR = 0; return; }
-    if (!pasteActive && G.mousey == 1 && (ch == MOUSE_CLICK || ch == MOUSE_UP || ch == MOUSE_DOWN)) { editorTabMouse(ch); return; }
+    if (!pasteActive) {
+        int mouse = ch == MOUSE_CLICK || ch == MOUSE_UP || ch == MOUSE_DOWN;
+        if (mouse && editorWhichKeyActive()) {
+            int rows = editorWhichKeyRows();
+            int hit = rows ? G.mousey >= G.screenrows + 2 - rows && G.mousey <= G.screenrows + 1 : G.mousey == G.screenrows + 3;
+            if (hit && (ch == MOUSE_UP || ch == MOUSE_DOWN)) {
+                whichKeyLayout layout = editorWhichKeyLayout(rows ? rows : 1);
+                if (layout.pages > 1) {
+                    size_t page = layout.page;
+                    if (ch == MOUSE_UP && page) page--;
+                    if (ch == MOUSE_DOWN && page + 1 < layout.pages) page++;
+                    if (page != layout.page) { E.whichKeyPage = page; screenChanged = 1; }
+                    return;
+                }
+            }
+            E.pendingPrefix = 0;
+            if (hit) return;
+        }
+        if (!mouse && editorProcessPrefixKey(ch)) return;
+        if (G.mousey == 1 && mouse) { editorTabMouse(ch); return; }
+    }
     if (pasteActive && E.mode == MODE_COMMAND) { editorCommandAppend(ch); return; }
     if (E.hexView) {
         if (!pasteActive) editorProcessHexKey(ch);
@@ -3673,22 +4757,8 @@ static void editorProcessKeypress(int ch) {
         editorProcessCommandKey(ch);
         return;
     }
-    if (E.mode == MODE_NORMAL) {
-        if (E.leaderPending) {
-            E.leaderPending = 0;
-            if (ch == 'w') {
-                editorSave();
-                return;
-            }
-            if (ch == 'q') { editorQuit(0); return; }
-        }
-        if (ch == ' ') {
-            E.leaderPending = 1;
-            return;
-        }
-    }
     if (!E.filename && ch != ':' && ch != '\x1b') {
-        if (ch == 'i' || ch == 'a' || ch == '/') editorSetStatusMessage(" No file: :edit <file>");
+        if (ch == 'i' || ch == 'a' || ch == 'o' || ch == '/') editorSetStatusMessage(" No file: :edit <file>");
         return;
     }
     if (E.mode == MODE_NORMAL && ch == '/') { editorBeginSearch(); return; }
@@ -3709,10 +4779,18 @@ static void editorProcessKeypress(int ch) {
         E.mode = MODE_NORMAL;
         return;
     }
+    if (E.mode == MODE_NORMAL && ch == 'v') {
+        E.visualY = E.cy; E.visualX = E.cx;
+        E.mode = MODE_VISUAL;
+        return;
+    }
+    if (E.mode == MODE_VISUAL && ch == 'y') { editorVisualYank(); return; }
+    if (E.mode == MODE_VISUAL && ch == 'x') { editorVisualDelete(); return; }
     if (E.mode == MODE_NORMAL && ch == 'x') { editorDeleteCurrentChar(); return; }
+    if (E.mode == MODE_NORMAL && ch == 'o') { editorOpenBelow(); return; }
     if (E.mode == MODE_NORMAL && (ch == 'i' || ch == 'a')) {
-        if (ch == 'a' && E.cy < E.numrows && E.cx < E.row[E.cy].size) editorMoveCursor(ARROW_RIGHT);
         E.mode = MODE_INSERT;
+        if (ch == 'a' && E.cy < E.numrows && E.cx < E.row[E.cy].size) editorMoveCursor(ARROW_RIGHT);
         return;
     }
 
@@ -3735,7 +4813,14 @@ static void editorProcessKeypress(int ch) {
             }
             break;
         case MOUSE_CLICK:
-            if (!screenChanged) editorMouseClick();
+            if (!screenChanged && G.mousey >= 2 && G.mousey <= G.screenrows + 1 &&
+                G.mousex >= 1 && G.mousex <= G.screencols) {
+                if (E.mode == MODE_VISUAL) E.mode = MODE_NORMAL;
+                editorMouseClick();
+                mouseHeld = 1;
+                pressX = G.mousex; pressY = G.mousey;
+                anchorX = E.cx; anchorY = E.cy;
+            }
             break;
         case MOUSE_UP:
         case MOUSE_DOWN:
@@ -3776,7 +4861,250 @@ static void editorFreeBuffer(void) {
     memset(&E, 0, sizeof(E));
 }
 
+enum externalNotice {
+    EXTERNAL_NONE,
+    EXTERNAL_CONFLICT,
+    EXTERNAL_UNAVAILABLE,
+    EXTERNAL_RELOAD_FAILED
+};
+
+static void editorExternalNotice(int notice) {
+    if (notice == EXTERNAL_CONFLICT) editorSetStatusMessage(" File changed externally; unsaved changes kept");
+    else if (notice == EXTERNAL_UNAVAILABLE) editorSetStatusMessage(" File unavailable on disk; buffer kept");
+    else if (notice == EXTERNAL_RELOAD_FAILED) editorSetStatusMessage(" External reload failed; buffer kept (retrying)");
+}
+
+static void editorSetExternalNotice(int notice) {
+    if (E.externalNotice == notice) return;
+    E.externalNotice = notice;
+    editorExternalNotice(notice);
+}
+
+static int editorReloadBuffer(void) {
+    editorConfig *target = activeBuffer;
+    editorConfig replacement = {0};
+    int oldColumn = 0;
+    if (!target->hexView && target->cy < target->numrows)
+        oldColumn = editorRowCxToRx(&target->row[target->cy], target->cx);
+    activeBuffer = &replacement;
+    initEditor();
+    int result = editorOpenFile(target->filename, 1, target->hexView);
+    if (result == 0) {
+        E.canonicalPath = realpath(E.filename, NULL);
+        struct stat current;
+        if (!E.canonicalPath || stat(E.filename, &current) < 0 ||
+            !editorSameFile(&E.fileSnapshot, &current)) result = -1;
+    }
+    if (result < 0) {
+        editorFreeBuffer();
+        activeBuffer = target;
+        return -1;
+    }
+    E.hexUtf8Preview = target->hexUtf8Preview;
+    E.mode = target->mode == MODE_INSERT && !E.hexView ? MODE_INSERT : MODE_NORMAL;
+    E.pendingPrefix = E.hexView == target->hexView && E.mode == MODE_NORMAL ? target->pendingPrefix : 0;
+    E.whichKeyPage = E.pendingPrefix ? target->whichKeyPage : 0;
+    if (E.hexView && target->hexView) {
+        E.hexPos = target->hexPos < E.hexLen ? target->hexPos : E.hexLen;
+        E.hexTop = target->hexTop;
+        E.hexEditing = target->hexEditing;
+    } else if (!E.hexView && !target->hexView) {
+        int last = editorLastRow();
+        E.cy = target->cy < last ? target->cy : last;
+        E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], oldColumn) : 0;
+        E.rowoff = target->rowoff;
+        E.coloff = target->coloff;
+    }
+    memcpy(E.search, target->search, sizeof(E.search));
+    E.searchLen = target->searchLen;
+    memcpy(E.hexSearch, target->hexSearch, sizeof(E.hexSearch));
+    E.hexSearchLen = target->hexSearchLen;
+    editorHexParseSearch();
+    E.searchChanged = E.syntaxDirty = 1;
+    E.dirty = 0;
+    activeBuffer = target;
+    editorFreeBuffer();
+    *target = replacement;
+    fileWatchDirty = 1;
+    if (editorInitTreeSitter() >= 0) editorSetStatusMessage(" File reloaded from disk");
+    return 0;
+}
+
+typedef struct fileWatchEntry {
+    int descriptor;
+    char *name;
+} fileWatchEntry;
+
+static fileWatchEntry *fileWatches;
+static size_t fileWatchCount, fileWatchCapacity;
+
+static void editorWatchFree(void) {
+#if defined(__APPLE__)
+    for (size_t i = 0; i < fileWatchCount; i++) close(fileWatches[i].descriptor);
+#endif
+    for (size_t i = 0; i < fileWatchCount; i++) free(fileWatches[i].name);
+    free(fileWatches); fileWatches = NULL;
+    fileWatchCount = fileWatchCapacity = 0;
+    if (fileWatchFd >= 0) close(fileWatchFd);
+    fileWatchFd = -1; fileWatchComplete = 0;
+}
+
+static void editorWatchRecord(int descriptor, const char *name) {
+    if (fileWatchCount == fileWatchCapacity) {
+        fileWatchCapacity = editorGrowCapacity(fileWatchCapacity, fileWatchCount + 1);
+        fileWatches = xrealloc(fileWatches, fileWatchCapacity * sizeof(*fileWatches));
+    }
+    fileWatches[fileWatchCount++] = (fileWatchEntry){descriptor, name ? strdup(name) : NULL};
+    if (name && !fileWatches[fileWatchCount - 1].name) die("file watch name");
+}
+
+static int editorWatchAdd(const char *path, const char *name) {
+#if defined(__linux__)
+    uint32_t mask = IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF;
+    if (name) mask |= IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_ONLYDIR;
+    int wd = inotify_add_watch(fileWatchFd, path, mask | IN_MASK_ADD);
+    if (wd < 0) return 0;
+    editorWatchRecord(wd, name);
+    return 1;
+#elif defined(__APPLE__)
+    int fd = open(path, O_EVTONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+        NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE, 0, NULL);
+    if (kevent(fileWatchFd, &event, 1, NULL, 0, NULL) < 0) { close(fd); return 0; }
+    editorWatchRecord(fd, NULL);
+    (void)name;
+    return 1;
+#else
+    (void)path; (void)name;
+    return 0;
+#endif
+}
+
+static int editorWatchPath(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    if (!*name) return 0;
+    char *parent;
+    if (!slash) parent = strdup(".");
+    else if (slash == path) parent = strdup("/");
+    else parent = strndup(path, (size_t)(slash - path));
+    if (!parent) die("watch parent");
+    int directory = editorWatchAdd(parent, name);
+    free(parent);
+    int file = editorWatchAdd(path, NULL);
+    return directory && (file || errno == ENOENT);
+}
+
+static void editorWatchEnsure(void) {
+    int64_t now = editorNowMs();
+    if (!fileWatchDirty && (fileWatchComplete || now < fileWatchRetry || !bufferCount)) return;
+    editorWatchFree(); fileWatchDirty = 0;
+    fileWatchRetry = now + 10000;
+    if (!bufferCount) return;
+#if defined(__linux__)
+    fileWatchFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+#elif defined(__APPLE__)
+    fileWatchFd = kqueue();
+    if (fileWatchFd >= 0 && fcntl(fileWatchFd, F_SETFD, FD_CLOEXEC) < 0) { close(fileWatchFd); fileWatchFd = -1; }
+#endif
+    if (fileWatchFd < 0) return;
+    fileWatchComplete = 1;
+    for (size_t i = 0; i < bufferCount; i++) {
+        editorConfig *b = buffers[i];
+        if (!editorWatchPath(b->filename)) fileWatchComplete = 0;
+        if (b->canonicalPath && strcmp(b->canonicalPath, b->filename) && !editorWatchPath(b->canonicalPath)) fileWatchComplete = 0;
+    }
+    if (!fileWatchCount) editorWatchFree();
+    nextFileCheck = 0;
+}
+
+static void editorWatchRead(void) {
+    int changed = 0;
+#if defined(__linux__)
+    union { struct inotify_event align; char data[16384]; } input;
+    for (int batch = 0; batch < 8; batch++) {
+        ssize_t n = read(fileWatchFd, input.data, sizeof(input.data));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        for (size_t pos = 0; pos + sizeof(struct inotify_event) <= (size_t)n;) {
+            const struct inotify_event *event = (const struct inotify_event *)(input.data + pos);
+            size_t size = sizeof(*event) + event->len;
+            if (size > (size_t)n - pos) break;
+            pos += size;
+            if (event->mask & IN_Q_OVERFLOW) { changed = fileWatchDirty = 1; continue; }
+            for (size_t i = 0; i < fileWatchCount; i++) {
+                fileWatchEntry *entry = &fileWatches[i];
+                if (entry->descriptor != event->wd) continue;
+                if (!entry->name || !event->len || !strcmp(entry->name, event->name)) {
+                    changed = 1;
+                    if (event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM)) fileWatchDirty = 1;
+                    break;
+                }
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    struct kevent events[32];
+    struct timespec zero = {0};
+    int n;
+    for (int batch = 0; batch < 8 && (n = kevent(fileWatchFd, NULL, 0, events, 32, &zero)) > 0; batch++) {
+        changed = 1;
+        for (int i = 0; i < n; i++) {
+            if ((events[i].flags & (EV_ERROR | EV_EOF)) || (events[i].fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE))) fileWatchDirty = 1;
+        }
+    }
+#endif
+    if (changed) nextFileCheck = 0;
+}
+
+static void editorCheckExternalFiles(void) {
+    int64_t now = editorNowMs();
+    if (now < nextFileCheck) return;
+    nextFileCheck = now + (fileWatchComplete ? FILE_WATCH_FALLBACK_MS : FILE_CHECK_INTERVAL_MS);
+    editorConfig *current = activeBuffer;
+    for (size_t i = 0; i < bufferCount; i++) {
+        activeBuffer = buffers[i];
+        struct stat disk;
+        if (stat(E.filename, &disk) < 0) {
+            if (E.newfile && errno == ENOENT) E.externalNotice = EXTERNAL_NONE;
+            else editorSetExternalNotice(EXTERNAL_UNAVAILABLE);
+            continue;
+        }
+        if (!S_ISREG(disk.st_mode)) {
+            editorSetExternalNotice(EXTERNAL_UNAVAILABLE);
+            continue;
+        }
+        if (E.snapshotValid && editorSameFile(&E.fileSnapshot, &disk)) {
+            E.externalNotice = EXTERNAL_NONE;
+            continue;
+        }
+        if (E.dirty) {
+            editorSetExternalNotice(EXTERNAL_CONFLICT);
+            continue;
+        }
+        if (E.mode == MODE_COMMAND || E.mode == MODE_SEARCH || E.hexNibble >= 0 ||
+            (activeBuffer == current && (pasteActive || mouseHeld))) {
+            if (nextFileCheck > now + FILE_CHECK_INTERVAL_MS) nextFileCheck = now + FILE_CHECK_INTERVAL_MS;
+            continue;
+        }
+        if (editorReloadBuffer() < 0) {
+            editorSetExternalNotice(EXTERNAL_RELOAD_FAILED);
+            if (nextFileCheck > now + FILE_CHECK_INTERVAL_MS) nextFileCheck = now + FILE_CHECK_INTERVAL_MS;
+        }
+        else if (activeBuffer == current) screenChanged = tabDirty = 1;
+    }
+    activeBuffer = current;
+}
+
 static void editorFreeAllBuffers(void) {
+#if defined(__APPLE__)
+    editorBatteryRelease();
+#endif
+    editorWatchFree();
+    editorReapClipboard();
+    editorRenderFree();
     for (size_t i = 0; i < bufferCount; i++) {
         activeBuffer = buffers[i];
         editorFreeBuffer();
@@ -3787,6 +5115,9 @@ static void editorFreeAllBuffers(void) {
     if (sharedQueryCursor) ts_query_cursor_delete(sharedQueryCursor);
     if (sharedBracketQuery) ts_query_delete(sharedBracketQuery);
     if (sharedCQuery) ts_query_delete(sharedCQuery);
+    if (sharedNasmBracketQuery) ts_query_delete(sharedNasmBracketQuery);
+    if (sharedNasmQuery) ts_query_delete(sharedNasmQuery);
+    sharedNasmBracketQuery = sharedNasmQuery = NULL;
     sharedQueryCursor = NULL; sharedBracketQuery = sharedCQuery = NULL;
 }
 
@@ -3819,15 +5150,16 @@ static int editorEditPath(const char *name) {
     memset(candidate, 0, sizeof(*candidate));
     activeBuffer = candidate; initEditor();
     E.canonicalPath = canonical;
-    if (editorOpen(name) < 0) {
+    if (editorOpenFile(name, 0, -1) < 0) {
         int error = errno;
         editorFreeBuffer(); free(candidate); activeBuffer = previous;
         editorSetStatusMessage(" Open failed: %s", strerror(error));
         return -1;
     }
-    if (previous != &initialBuffer) previous->leaderPending = 0;
+    if (previous != &initialBuffer) previous->pendingPrefix = 0;
     buffers[bufferCount] = candidate;
     activeIndex = bufferCount++;
+    fileWatchDirty = 1;
     editorInitTreeSitter();
     screenChanged = tabDirty = 1;
     editorEnsureTabVisible();
@@ -3852,11 +5184,12 @@ static void editorCloseBuffer(size_t index, int force) {
     editorConfig *target = buffers[index];
     if (target->dirty && !force) {
         if (index != activeIndex) editorActivateBuffer(index);
-        E.mode = MODE_NORMAL; E.hexEditing = 0; E.hexNibble = -1; E.leaderPending = 0;
+        E.mode = MODE_NORMAL; E.hexEditing = 0; E.hexNibble = -1; E.pendingPrefix = 0;
         editorResetCommand();
         editorSetStatusMessage(" Unsaved changes: :write or :close!");
         return;
     }
+    fileWatchDirty = 1;
     if (bufferCount == 1) {
         activeBuffer = target; editorFreeBuffer(); free(target);
         bufferCount = activeIndex = tabFirst = 0;
@@ -3872,6 +5205,7 @@ static void editorCloseBuffer(size_t index, int force) {
         if (activeIndex >= bufferCount) activeIndex = bufferCount - 1;
         activeBuffer = buffers[activeIndex];
         screenChanged = 1;
+        if (E.externalNotice) editorExternalNotice(E.externalNotice);
     } else {
         if (index < activeIndex) activeIndex--;
         activeBuffer = previous;
@@ -3896,6 +5230,7 @@ int main(int argc, char *argv[]) {
     for (int i = 0; i < 2; i++) G.resourceUsage[i] = -1;
     G.batteryIcon = "BAT";
     if (atexit(editorFreeAllBuffers) != 0) { errno = ENOMEM; die("atexit buffers"); }
+    resizePending = 0;
     editorUpdateWindowSize();
     char startupError[sizeof(E.statusmsg)] = "";
     for (int i = 1; i < argc; i++) {
@@ -3908,32 +5243,43 @@ int main(int argc, char *argv[]) {
     int64_t nextFrame = editorNowMs() + FRAME_INTERVAL_MS;
     int pendingFrame = 0;
     while (!stopSignal) {
+        editorWatchEnsure();
         int64_t now = editorNowMs();
-        int timeout = INPUT_IDLE_MS;
-        if (pendingFrame || (!E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0)) timeout = now < nextFrame ? (int)(nextFrame - now) : 0;
-        int64_t statusWake = nextStatusSample > nextFrame ? nextStatusSample : nextFrame;
-        if (statusWake <= now) timeout = 0;
-        else if (statusWake - now < timeout) timeout = (int)(statusWake - now);
-        if (inputPos < inputLen) timeout = 0;
-        struct pollfd fd = {STDIN_FILENO, POLLIN, 0};
-        int ready = poll(&fd, 1, timeout);
+        int64_t wake = nextStatusSample < nextFileCheck ? nextStatusSample : nextFileCheck;
+        if ((pendingFrame || (!E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0)) && nextFrame < wake) wake = nextFrame;
+        if (escapeDeadline && escapeDeadline < wake) wake = escapeDeadline;
+        if (clipboardReapCount && now + 50 < wake) wake = now + 50;
+        int timeout = wake <= now ? 0 : wake - now > INT_MAX ? INT_MAX : (int)(wake - now);
+        if (inputPos < inputLen || resizePending) timeout = 0;
+        struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {signalPipe[0], POLLIN, 0}, {fileWatchFd, POLLIN, 0}};
+        int ready = poll(fds, 3, timeout);
         if (stopSignal) break;
         if (ready < 0 && errno != EINTR) die("等待终端输入失败");
-        if (ready > 0 && (fd.revents & (POLLERR | POLLNVAL | POLLHUP))) break;
-        if (editorUpdateWindowSize()) pendingFrame = 1;
+        if (ready > 0 && (fds[0].revents & (POLLERR | POLLNVAL | POLLHUP))) break;
+        if (fds[1].revents & POLLIN) editorDrainSignalPipe();
+        if (fds[2].revents & POLLIN) editorWatchRead();
+        if (fds[2].revents & (POLLERR | POLLNVAL | POLLHUP)) { editorWatchFree(); nextFileCheck = 0; }
+        if (resizePending) {
+            resizePending = 0;
+            if (editorUpdateWindowSize()) pendingFrame = 1;
+        }
+        editorReapClipboard();
         if (G.screenrows > 0 && G.screencols > 0 && screenChanged) editorScroll();
         int64_t batchEnd = editorNowMs() + FRAME_INTERVAL_MS / 2;
         for (int i = 0; i < INPUT_BATCH_MAX && !stopSignal; i++) {
             int key = editorReadKey();
             if (key != -1) {
                 editorProcessKeypress(key);
+                editorClampNormalCursor();
                 if (G.screenrows > 0 && G.screencols > 0) editorScroll();
                 pendingFrame = 1;
             } else if (inputPos == inputLen) break;
             if (editorNowMs() >= batchEnd) break;
         }
         now = editorNowMs();
-        if (now >= nextFrame) {
+        int timed = now >= nextStatusSample || now >= nextFileCheck;
+        int animation = !E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0;
+        if (timed || ((pendingFrame || animation) && now >= nextFrame)) {
             editorRefreshScreen();
             int interval = !E.hexView && E.guide.running ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
             int64_t done = editorNowMs();
