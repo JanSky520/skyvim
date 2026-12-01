@@ -30,6 +30,8 @@
 #include <CoreFoundation/CoreFoundation.h>    // Core Foundation 字典、数组及数值接口
 #include <IOKit/ps/IOPowerSources.h>    // 获取系统电源及电池状态
 #include <IOKit/ps/IOPSKeys.h>    // 电池容量及类型对应的字典键
+#include <mach/mach.h>    // 系统 CPU 累计时间与虚拟内存统计
+#include <sys/sysctl.h>    // 查询物理内存总量
 #include <copyfile.h>    // 复制 macOS 扩展属性及 ACL
 #include <IOKit/IOKitLib.h>    // 读取 AppleSmartBattery 的电压与电流
 #elif defined(__linux__)    // Linux 使用 sysfs 电源设备信息
@@ -44,7 +46,7 @@ extern const TSLanguage *tree_sitter_c(void);    // 声明由 C 语言 grammar �
 #define FRAME_INTERVAL_MS 16    // 两次绘制之间至少间隔 16 毫秒，约 60 FPS
 #define INPUT_BATCH_MAX 256    // 每轮最多处理的输入事件数，防止输入持续到达时饿死绘制
 #define INPUT_IDLE_MS 100    // 空闲时等待输入并定期检查窗口、时间和消息过期
-#define BATTERY_INTERVAL_MS 1000    // 电量与电池功率每隔一秒采样一次
+#define STATUS_INTERVAL_MS 1000    // CPU、RAM、电量及电池功率每隔一秒采样一次
 #ifndef NERD_BATTERY_ICONS    // 允许通过编译参数关闭 Nerd Fonts 图标
 #define NERD_BATTERY_ICONS 1    // 默认使用 Nerd Fonts 3.x 电池图标
 #endif    // 结束图标开关定义
@@ -98,6 +100,9 @@ extern const TSLanguage *tree_sitter_c(void);    // 声明由 C 语言 grammar �
 #define MOCHA_MAUVE_BG "\x1b[48;2;203;166;247m"    // Mauve：命令模式标签背景
 #define MOCHA_GREEN_BG "\x1b[48;2;166;227;161m"    // Green：插入模式标签背景
 #define MOCHA_BLUE_BG "\x1b[48;2;137;180;250m"    // Blue：光标位置标签背景
+#define MOCHA_RESOURCE_BG "\x1b[48;2;43;63;76m"    // 蓝青色深背景：CPU 与 RAM 共享同一资源区
+#define MOCHA_ENERGY_BG "\x1b[48;2;48;66;57m"    // 深绿色背景：电池电量与功耗共享同一电源区
+#define MOCHA_FILE_INFO_BG "\x1b[48;2;59;53;78m"    // 深紫灰色 #3b354e：位置、编码与文件大小共享背景
 #define MOCHA_EDITOR_STYLE "\x1b[0m" MOCHA_BASE_BG MOCHA_TEXT    // 先重置属性，再恢复编辑区前景及背景
 
 // 数据 ----------------------------------------------------------------------
@@ -166,31 +171,25 @@ enum editorEncoding {    // 定义编辑器可以验证的三种字节状态
 
 typedef struct erow {    // 定义一行文本的数据结构
     size_t capacity;    // 原始文本的已分配字节数
-    size_t renderCapacity;    // 渲染缓冲区的已分配字节数
+    size_t hlCapacity;    // 复用语法高亮缓冲区容量
     int size;        // 原始 UTF-8 字节数，不包括 \0
     char *chars;     // 指向该行原始字符数据的指针
-    char *render;    // 渲染后的字符串
+    int simpleAscii;    // 全部为可打印 ASCII 时直接映射字节与显示列
     unsigned char *hl;    // 每个原始 UTF-8 字节的高亮类型，NULL 表示普通文本
     int eol;         // 该行末尾的换行符类型
     enum editorEncoding encoding;    // 缓存本行原始字节的编码分类
 } erow;    // 结束行结构体并定义类型别名
 
 typedef struct editorConfig {    // 定义整个编辑器的运行状态
-    struct termios orig_termios;    // 原始终端备份（用于程序退出时恢复）
     erow *row;                      // 编辑器的行
     int cx;                         // 光标在原始行中的字节偏移（字符边界）
     int cy;                         // 光标的行位置
     int rx;                         // 光标对应的终端显示列位置
-    int screenrows;                 // 文本区域的可见行数，不含状态栏和消息栏
-    int terminalrows;               // 终端窗口的实际总行数
-    int mousex;                     // 最近一次鼠标事件的屏幕列坐标（从 1 开始）
-    int mousey;                     // 最近一次鼠标事件的屏幕行坐标（从 1 开始）
-    int screencols;                 // 屏幕可见的列数
     int numrows;                    // 文件的总行数
     int rowoff;                     // 行偏移
     int coloff;                     // 列偏移
     enum editorMode mode;           // 当前编辑模式，决定输入行为和光标样式
-    char command[80];               // 命令输入缓冲区，不包含冒号，末尾保留 NUL
+    char command[PATH_MAX + 16];               // 命令输入缓冲区，不包含冒号，末尾保留 NUL
     int commandLen;                 // 当前命令的 ASCII 字符数量
     int commandCompleteIndex;       // 空命令开始补全时的候选索引，-1 表示未循环补全
     char search[256];               // 当前搜索词，保存原始 UTF-8 字节
@@ -222,6 +221,8 @@ typedef struct editorConfig {    // 定义整个编辑器的运行状态
     int snapshotValid;    // 是否有可比较的文件快照
     TSTree *syntaxTree;    // 缓存上次成功解析的语法树
     char *syntaxSource;    // 缓存上次解析使用的原始字节
+    char *syntaxScratch;    // 复用下一次解析的源码拼接缓冲区
+    size_t syntaxCapacity, syntaxScratchCapacity;    // 记录双缓冲区已分配容量
     size_t syntaxLength;    // 缓存源码的长度
     int newfile;                    // 新文件标记：1 表示尚未创建到磁盘
     TSParser *parser;               // C 语言 Tree-sitter 解析器
@@ -232,11 +233,11 @@ typedef struct editorConfig {    // 定义整个编辑器的运行状态
     time_t statusmsg_time;          // 最近一次设置消息的时间戳
     int encodingCounts[ENCODING_COUNT];    // 各类编码行数，避免每次刷新扫描整个文件
     size_t textBytes;               // 缓存当前文本保存时的真实字节长度
-    char clockText[16];             // 缓存本地时间 HH:MM:SS
-    char batteryText[16];           // 缓存电池百分比或不可用标记
-    const char *batteryIcon;        // 指向当前电量对应的静态 Nerd Fonts 图标
-    int powerDirection;             // 1 充电、-1 放电、0 静止或方向未知
-    char powerText[24];             // 缓存不带正负号的电池功率大小，不可用时显示 --
+    size_t rowCapacity;    // 每个缓冲区独立的行数组容量
+    char *canonicalPath;    // 用于识别已打开文件的规范路径
+#if NERD_FILE_ICONS
+    const struct fileIcon *fileIcon;    // 缓存本缓冲区的文件图标
+#endif
 } editorConfig;    // 结束编辑器状态结构体
 
 typedef struct abuf {    // 定义用于合并终端输出的缓冲区
@@ -245,7 +246,35 @@ typedef struct abuf {    // 定义用于合并终端输出的缓冲区
     size_t cap; // 已分配的容量，复用内存并按倍数扩容
 } abuf;    // 结束输出缓冲区结构体
 
-editorConfig E;    // 定义全局编辑器状态，静态存储期自动清零
+typedef struct editorGlobal {    // 与文件无关的终端和系统状态
+    struct termios orig_termios;    // 原始终端备份（用于程序退出时恢复）
+    int screenrows;                 // 文本区域的可见行数，不含标签栏、状态栏和消息栏
+    int terminalrows;               // 终端窗口的实际总行数
+    int mousex;                     // 最近一次鼠标事件的屏幕列坐标（从 1 开始）
+    int mousey;                     // 最近一次鼠标事件的屏幕行坐标（从 1 开始）
+    int screencols;                 // 屏幕可见的列数
+    char clockText[16];             // 缓存本地时间 HH:MM:SS
+    char batteryText[16];           // 缓存电池百分比或不可用标记
+    const char *batteryIcon;        // 指向当前电量对应的静态 Nerd Fonts 图标
+    int powerDirection;             // 1 充电、-1 放电、0 静止或方向未知
+    int resourceUsage[2];            // CPU、RAM 使用率，负数表示不可用
+    unsigned resourceRevision;       // 资源数值变化时更新状态栏版本
+    char powerText[24];             // 缓存不带正负号的电池功率大小，不可用时显示 --
+} editorGlobal;
+static editorGlobal G;    // 所有缓冲区共享的系统状态
+static editorConfig initialBuffer;    // 初始占位状态，供启动和核心基准测试使用
+static editorConfig *activeBuffer = &initialBuffer;    // 当前活动缓冲区指针
+#define E (*activeBuffer)    // 原有编辑函数继续直接操作当前缓冲区
+static editorConfig **buffers;    // 已打开缓冲区指针数组
+static size_t bufferCount, bufferCapacity, activeIndex, tabFirst;    // 缓冲区数量、容量、活动编号及标签视口
+static int tabDirty = 1, tabLastDirty = -1;    // 按需重绘标签栏
+static int tabRightColumn;    // 上次绘制的右侧滚动箭头所在列
+static size_t tabDrawFirst, tabDrawCount;    // 鼠标命中检测使用已绘制的标签范围
+static void editorFreeBuffer(void);    // 释放当前缓冲区所有资源
+static void initEditor(void);    // 初始化当前缓冲区
+static int editorEditBuffer(const char *name);    // 打开或激活文件
+static void editorEnsureTabVisible(void);    // 将当前标签滚动到可见范围
+static void editorCloseBuffer(size_t index, int force);    // 安全关闭指定缓冲区    // 定义全局编辑器状态，静态存储期自动清零
 static int rawActive = 0;    // 标记终端是否需要恢复，防止重复清理
 static int kittyColorsActive = 0;    // 标记 Kitty 原有颜色是否已经压栈，便于退出时恢复
 static int screenActive = 0;    // 标记是否已请求进入备用屏幕
@@ -256,8 +285,7 @@ static size_t inputLen = 0;    // 当前输入缓冲区中实际有效的字节�
 static int pasteActive = 0;    // 终端是否正在传输括号粘贴数据
 static int pasteCR = 0;    // 用于将粘贴中的 CRLF 合并为一个换行
 static volatile sig_atomic_t stopSignal = 0;    // 信号处理函数只写入这个安全标记
-static size_t rowCapacity = 0;    // 行数组容量，避免每插入一行就扩容
-static int64_t nextBattery = 0;    // 下次电池采样的单调时钟期限，供事件循环与状态更新共同使用
+static int64_t nextStatusSample = 0;    // 下次系统状态采样的单调时钟期限，供事件循环与状态更新共同使用
 
 // 文件保存需要在文件操作模块中调用消息显示函数
 static void editorSetStatusMessage(const char *fmt, ...);    // 提前声明可变参数消息函数，供保存模块调用
@@ -294,7 +322,7 @@ static void disableRawMode(void) {    // 退出时恢复终端属性及原来的
     }    // 结束 Kitty 配色恢复
     if (rawActive) {    // 仅在 Raw Mode 已经开启时恢复原始属性
         rawActive = 0;    // 清除 Raw Mode 标记
-        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios) == -1)    // 恢复原始终端属性
+        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &G.orig_termios) == -1)    // 恢复原始终端属性
             perror("终端恢复失败");    // 恢复失败只报告错误，不递归退出
     }    // 结束 Raw Mode 清理
 }    // 结束当前函数
@@ -342,14 +370,14 @@ static void editorInstallSignals(void) {    // 在修改终端属性前注册处
 }    // 结束信号注册
 
 static void enableRawMode(void) {    // 将终端切换到适合编辑器的原始输入模式
-    if (tcgetattr(STDIN_FILENO, &E.orig_termios) == -1) die("无法读取终端设置");    // 读取并备份终端原始属性
+    if (tcgetattr(STDIN_FILENO, &G.orig_termios) == -1) die("无法读取终端设置");    // 读取并备份终端原始属性
 
     if (atexit(disableRawMode) != 0) {    // 注册正常退出时的终端恢复函数
         errno = ENOMEM;    // 标记注册失败为内存错误
         die("注册终端恢复函数失败");    // 报告退出回调注册失败
     }    // 结束当前代码块
 
-    struct termios raw = E.orig_termios;    // 复制原始设置，避免直接修改备份
+    struct termios raw = G.orig_termios;    // 复制原始设置，避免直接修改备份
     raw.c_lflag &= (tcflag_t)~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);    // 关闭回显、规范输入、扩展处理及信号键
     raw.c_iflag &= (tcflag_t)~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);    // 关闭输入转换和软件流控，防止 Ctrl-S 暂停终端输出
     raw.c_oflag &= (tcflag_t)~(tcflag_t)(OPOST);    // 关闭输出后处理，由编辑器控制换行
@@ -414,8 +442,8 @@ static int editorParseMouse(const char *seq, size_t len, int final) {    // 解�
     }    // 结束参数解析
     if (field != 2 || !digits || value[1] < 1 || value[2] < 1 || final != 'M') return -1;    // 忽略不完整报告、无效坐标和释放事件
     int button = value[0] & ~(4 | 8 | 16);    // 去除 Shift、Alt 和 Ctrl 修饰键标记
-    E.mousex = value[1];    // 保存终端报告的列坐标
-    E.mousey = value[2];    // 保存终端报告的行坐标
+    G.mousex = value[1];    // 保存终端报告的列坐标
+    G.mousey = value[2];    // 保存终端报告的行坐标
     if (button == 0) return MOUSE_CLICK;    // 左键按下时定位编辑光标
     if (button == 64) return MOUSE_UP;    // 滚轮向上时滚动文件视图
     if (button == 65) return MOUSE_DOWN;    // 滚轮向下时滚动文件视图
@@ -519,11 +547,11 @@ static int editorUpdateWindowSize(void) {    // 每轮刷新前查询真实窗�
         if (errno == EINTR) return 0;    // 被信号中断时保留上一次有效尺寸，下轮重新查询
         die("获取窗口大小失败");    // 报告真正的窗口查询失败
     }    // 结束查询错误处理
-    int changed = E.terminalrows != ws.ws_row || E.screencols != ws.ws_col;    // 判断是否需要更新布局
-    E.terminalrows = ws.ws_row;    // 更新终端实际行数
-    E.screencols = ws.ws_col;    // 更新终端实际列数
-    E.screenrows = E.terminalrows > 2 ? E.terminalrows - 2 : 0;    // 预留状态栏和消息栏，过小窗口暂不绘制文本
-    if (changed) screenChanged = 1;    // 即使在鼠标处理期间发现变化，也保留下一轮重绘标记
+    int changed = G.terminalrows != ws.ws_row || G.screencols != ws.ws_col;    // 判断是否需要更新布局
+    G.terminalrows = ws.ws_row;    // 更新终端实际行数
+    G.screencols = ws.ws_col;    // 更新终端实际列数
+    G.screenrows = G.terminalrows > 3 ? G.terminalrows - 3 : 0;    // 预留标签栏、状态栏和消息栏，过小窗口暂不绘制文本
+    if (changed) { screenChanged = tabDirty = 1; editorEnsureTabVisible(); }    // 即使在鼠标处理期间发现变化，也保留下一轮重绘标记
     return changed;    // 返回窗口尺寸是否变化
 }    // 结束当前函数
 
@@ -604,6 +632,7 @@ static int editorReadKey(void) {    // 读取完整 Unicode 按键；保留跨�
 // 计算码点的终端显示宽度；不可打印或非法字符返回 -1
 static int utf8Width(int cp) {    // 计算码点的终端显示宽度；不可打印或非法字符返回 -1
     if (cp < 32 || (cp >= 0x7f && cp <= 0x9f)) return -1; // 禁止直接渲染控制字符
+    if (cp >= 32 && cp < 127) return 1;    // 可打印 ASCII 始终占一列，无须查询 locale
     int width = wcwidth((wchar_t)cp);        // 使用当前 UTF-8 locale 的字符宽度表
     if (width < 0 && ((cp >= 0x20000 && cp <= 0x2ffff) || // 兼容部分旧系统的扩展汉字宽度表
                       (cp >= 0x30000 && cp <= 0x323af))) return 2; // 扩展区汉字通常占两列
@@ -634,6 +663,7 @@ static int utf8Unit(const char *s, int len, int col, int *width, int *cp) {    /
 
 // 将字节偏移转换为终端显示列，Tab 与宽字符按实际列宽计算
 static int editorRowCxToRx(erow *row, int cx) {    // 将字节偏移转换为终端显示列，Tab 与宽字符按实际列宽计算
+    if (row->simpleAscii) return cx;    // ASCII 字节偏移即显示列
     int rx = 0;                             // 从行首显示列零开始累计
     for (int j = 0; j < cx;) {                // 按编辑单元而非字节遍历
         int width, cp;                      // 保存当前单元的列宽及基础码点
@@ -647,6 +677,7 @@ static int editorRowCxToRx(erow *row, int cx) {    // 将字节偏移转换为�
 
 // 将目标显示列映射到合法字节边界，用于上下移动及翻页
 static int editorRowRxToCx(erow *row, int target) {    // 将目标显示列映射到合法字节边界，用于上下移动及翻页
+    if (row->simpleAscii) return target < 0 ? 0 : target > row->size ? row->size : target;    // 常量时间定位 ASCII 列
     int rx = 0, cx = 0;                     // 从行首同时累计列数和字节数
     while (cx < row->size) {                 // 遍历当前行的全部编辑单元
         int width, cp;                      // 保存当前单元宽度和码点
@@ -660,6 +691,7 @@ static int editorRowRxToCx(erow *row, int target) {    // 将目标显示列映�
 
 // 找到当前字节位置之前的编辑单元起点
 static int editorRowPrevCx(erow *row, int cx) {    // 找到当前字节位置之前的编辑单元起点
+    if (row->simpleAscii) return cx > 0 ? cx - 1 : 0;    // ASCII 单字符前移
     int pos = 0, rx = 0;                    // 从行首开始，避免误认非法续字节
     while (pos < cx) {                      // 遍历至当前光标附近
         int width, cp;                      // 保存单元的宽度和码点
@@ -673,6 +705,7 @@ static int editorRowPrevCx(erow *row, int cx) {    // 找到当前字节位置�
 
 // 将可能落入新组合单元内部的偏移修正到该单元末尾
 static int editorRowBoundary(erow *row, int cx) {    // 将可能落入新组合单元内部的偏移修正到该单元末尾
+    if (row->simpleAscii) return cx > row->size ? row->size : cx;    // ASCII 每个字节都是合法边界
     int pos = 0, rx = 0;                    // 从行首遍历合法边界
     while (pos < cx && pos < row->size) {    // 直到到达或超过目标偏移
         int width, cp;                      // 获取单元显示信息
@@ -707,31 +740,17 @@ static void editorUpdateRow(erow *row) {    // 更新渲染后的行：原始 UT
     E.syntaxDirty = 1;                      // 原始文本改变后，下一帧重新计算语法高亮
     E.encodingCounts[row->encoding]--;       // 移除本行之前的编码分类统计
     row->encoding = ENCODING_ASCII;          // 重新从纯 ASCII 状态开始检测
-    size_t needed = (size_t)row->size * TAB_STOP + 1;    // 预留最坏情况下的 Tab 展开空间
-    if (needed > row->renderCapacity) {    // 渲染缓冲区不足才分配
-        row->renderCapacity = editorGrowCapacity(row->renderCapacity, needed);    // 计算扩展容量
-        row->render = xrealloc(row->render, row->renderCapacity);    // 复用原有渲染内存
-    }    // 结束渲染缓冲区扩容
-    int idx = 0, rx = 0;                    // 分别记录渲染字节偏移和显示列数
-    for (int j = 0; j < row->size;) {        // 按完整编辑单元遍历原始文本
-        int width, cp;                      // 保存当前单元的显示宽度和码点
-        int n = utf8Unit(row->chars + j, row->size - j, rx, &width, &cp); // 获取单元
-        if (cp < 0) row->encoding = ENCODING_INVALID;    // 非法 UTF-8 字节优先标记为无效编码
-        else if (n > 1 && row->encoding == ENCODING_ASCII) row->encoding = ENCODING_UTF8;    // 合法多字节字符或组合字符说明该行不是纯 ASCII
-        if (cp == '\t') {                  // Tab 在渲染层转换为空格
-            memset(row->render + idx, ' ', (size_t)width); // 填满制表位所需列数
-            idx += width;                   // 空格的字节数与列宽相同
-        } else if (utf8Width(cp) < 0) {       // 非法编码及不可打印字符
-            row->render[idx++] = '?';       // 仅显示占位符，原始字节仍保留
-        } else {                            // 正常 UTF-8 字符或组合单元
-            if (utf8Width(cp) == 0) row->render[idx++] = '?'; // 孤立零宽标记添加可见基底
-            memcpy(row->render + idx, row->chars + j, (size_t)n); // 完整复制 UTF-8 字节
-            idx += n;                       // 更新渲染字节位置
-        }    // 结束当前代码块
-        j += n;                             // 前进原始字节偏移
-        rx += width;                        // 累计显示列数
-    }    // 结束当前代码块
-    row->render[idx] = '\0';               // 添加字符串结束符
+    row->simpleAscii = 1;    // 默认行仅含可打印 ASCII
+    for (int j = 0; j < row->size;) {    // 只更新编码与快速路径标志，不分配渲染副本
+        unsigned char ch = (unsigned char)row->chars[j];    // 检查原始字节
+        if (ch >= 32 && ch < 127) { j++; continue; }    // ASCII 快速路径
+        row->simpleAscii = 0;    // Tab、控制字符或 Unicode 需要真实显示宽度
+        int cp;    // 保存解码后的码点
+        int n = utf8Decode(row->chars + j, row->size - j, &cp);    // 校验完整 UTF-8 序列
+        if (cp < 0) row->encoding = ENCODING_INVALID;    // 保留非法字节分类
+        else if (n > 1 && row->encoding == ENCODING_ASCII) row->encoding = ENCODING_UTF8;    // 记录多字节编码
+        j += n;    // 前进到下一码点
+    }    // 完成行元数据扫描
     E.encodingCounts[row->encoding]++;       // 记录重新检测后的本行编码类型
 }    // 结束当前函数
 
@@ -744,23 +763,23 @@ static void editorInsertRow(int at, const char *s, size_t len) {    // 在指定
         die("文件过大");    // 停止无法安全分配的大文件处理
     }    // 结束当前代码块
     size_t required = (size_t)E.numrows + 1;    // 计算插入后需要的行数
-    if (required > rowCapacity) {    // 容量不足时才扩大行数组
-        rowCapacity = editorGrowCapacity(rowCapacity, required);    // 计算几何增长后的行数
-        if (rowCapacity > SIZE_MAX / sizeof(erow)) rowCapacity = required;    // 防止乘法溢出
-        E.row = xrealloc(E.row, sizeof(erow) * rowCapacity);    // 分配行数组
+    if (required > E.rowCapacity) {    // 容量不足时才扩大行数组
+        E.rowCapacity = editorGrowCapacity(E.rowCapacity, required);    // 计算几何增长后的行数
+        if (E.rowCapacity > SIZE_MAX / sizeof(erow)) E.rowCapacity = required;    // 防止乘法溢出
+        E.row = xrealloc(E.row, sizeof(erow) * E.rowCapacity);    // 分配行数组
     }    // 结束行数组扩容
     if (at < E.numrows)    // 插入位置后方仍有旧行时
         memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (size_t)(E.numrows - at));    // 将后续行整体向后移动一格
 
     E.row[at].size = (int)len;                 // 设置新行原始文本的字节数
     E.row[at].capacity = len + 1;    // 记录原始文本实际容量
-    E.row[at].renderCapacity = 0;    // 新行尚无渲染缓冲区
+    E.row[at].hlCapacity = 0;    // 初始没有高亮缓存
     E.row[at].chars = xmalloc(len + 1);    // 为新行分配原始文本空间
     memcpy(E.row[at].chars, s, len);      // 复制新行的全部原始字节
     E.row[at].chars[len] = '\0';          // 结尾添加 \0
 
     E.row[at].eol = EOL_NONE;              // 新行默认没有换行符
-    E.row[at].render = NULL;              // 渲染的字符串为空
+    E.row[at].simpleAscii = 1;    // 初始采用 ASCII 快速路径
     E.row[at].hl = NULL;                  // 新行尚未计算语法高亮
     E.row[at].encoding = ENCODING_ASCII;  // 新行先登记为 ASCII，随后由渲染函数重新检测
     E.encodingCounts[ENCODING_ASCII]++;   // 将新行纳入编码计数，供重新分类使用
@@ -771,7 +790,6 @@ static void editorInsertRow(int at, const char *s, size_t len) {    // 在指定
 
 static void editorFreeRow(erow *row) {    // 统一释放一行拥有的内存
     free(row->chars);    // 释放原始 UTF-8 字节
-    free(row->render);    // 释放渲染缓存
     free(row->hl);    // 释放语法高亮缓存
 }    // 结束行资源清理函数
 
@@ -789,7 +807,7 @@ static void editorDelRow(int at) {    // 删除指定行并释放该行内存
 // 指定位置插入完整 UTF-8 字符的字节序列
 static void editorRowInsertChar(erow *row, int at, const char *bytes, int n) {    // 指定位置插入完整 UTF-8 字符的字节序列
     if (at < 0 || at > row->size) at = row->size; // 无效位置修正到行末
-    if (n > INT_MAX - 1 - row->size) {           // 防止插入后行长度溢出
+    if (n > (INT_MAX - 1) / TAB_STOP - row->size) {           // 防止插入后行长度溢出
         errno = EOVERFLOW;                       // 标记整数溢出错误
         die("行过长");                            // 停止不安全的内存分配
     }    // 结束当前代码块
@@ -797,7 +815,13 @@ static void editorRowInsertChar(erow *row, int at, const char *bytes, int n) {  
     memmove(row->chars + at + n, row->chars + at, (size_t)(row->size - at + 1)); // 移动后续内容及结束符
     memcpy(row->chars + at, bytes, (size_t)n);   // 一次写入完整 UTF-8 字符
     row->size += n;                             // 增加原始字节数
-    editorUpdateRow(row);                       // 重新生成渲染文本
+    int simple = row->simpleAscii;    // 原行是否满足 ASCII 快速路径
+    for (int i = 0; simple && i < n; i++) {    // 仅检查新插入的字节
+        unsigned char c = (unsigned char)bytes[i];    // 获取新字节
+        if (c < 32 || c >= 127) simple = 0;    // 非普通 ASCII 需要重新计算元数据
+    }    // 完成新增字节检查
+    if (simple) E.syntaxDirty = 1;    // ASCII 编码和列映射未改变
+    else editorUpdateRow(row);                       // 重新生成渲染文本
 }    // 结束当前函数
 
 static void editorRowAppendString(erow *row, const char *s, size_t len) {    // 把指定字节序列追加到一行末尾
@@ -820,7 +844,8 @@ static void editorRowDelChar(erow *row, int at) {    // 指定位置删除一个
     int n = utf8Unit(row->chars + at, row->size - at, editorRowCxToRx(row, at), &width, &cp); // 计算完整单元长度
     memmove(row->chars + at, row->chars + at + n, (size_t)(row->size - at - n + 1)); // 删除完整单元并保留结束符
     row->size -= n;                              // 减少被删除单元的字节数
-    editorUpdateRow(row);    // 重新生成删除后的显示文本
+    if (row->simpleAscii) E.syntaxDirty = 1;    // 删除普通 ASCII 不改变编码或列宽
+    else editorUpdateRow(row);    // 重新生成删除后的显示文本
 
     E.dirty = 1;    // 标记文件已经修改
 }    // 结束当前函数
@@ -1122,50 +1147,50 @@ static void editorBuildTextFromHex(void) {    // 按原始 LF/CRLF 字节重建�
     E.syntaxDirty = E.searchChanged = 1;    // 请求重新计算语法和搜索高亮
 }    // 结束文本重建
 
-static void editorOpen(const char *filename) {    // 从磁盘读取指定文件并建立行数组
-    free(E.filename);    // 释放旧文件名的内存
-    E.filename = strdup(filename);    // 复制新的文件名字符串
-    if (!E.filename) die("strdup");    // 检查文件名内存是否分配成功
+static int editorOpen(const char *filename) {    // 读取文件，普通打开错误不终止整个编辑器
+    E.filename = strdup(filename);    // 保留打开路径，保存时仍检查原始路径
+    if (!E.filename) return -1;    // 报告内存不足
+    int fd = open(filename, O_RDONLY | O_NONBLOCK);    // 非阻塞打开，随后检查普通文件类型
+    if (fd < 0) {    // 处理新文件或错误
+        if (errno != ENOENT) return -1;    // 权限等错误由调用者显示
+        char *path = editorNewFilePath(filename);    // 验证新文件的父目录
+        if (!path) return -1;    // 父目录不存在或名称无效
+        free(E.filename);    // 释放原路径
+        E.filename = path;    // 新文件使用规范绝对路径
+        E.newfile = 1;    // 保存时安全创建文件
+        E.hexView = editorBinaryExtension();    // 根据扩展名选择初始视图
+        return 0;    // 新文件缓冲区已经准备好
+    }
+    int error = 0;    // 保存最初的读取错误
+    if (fstat(fd, &E.fileSnapshot) < 0) error = errno;    // 获取文件元数据
+    else if (!S_ISREG(E.fileSnapshot.st_mode)) error = ENOTSUP;    // 拒绝目录、管道等特殊文件
+    if (error) { close(fd); errno = error; return -1; }    // 保留失败原因
+    E.snapshotValid = 1;    // 保存时使用读取快照检测外部修改
+    unsigned char chunk[65536];    // 分块读取原始字节
+    for (;;) {    // 持续读取到文件末尾
+        ssize_t n = read(fd, chunk, sizeof(chunk));    // 获取下一块数据
+        if (n < 0 && errno == EINTR) continue;    // 重试被信号中断的读取
+        if (n < 0) { error = errno; break; }    // 记录读取错误
+        if (!n) break;    // 文件结束
+        if ((size_t)n >= SIZE_MAX - E.hexLen) { error = EOVERFLOW; break; }    // 防止长度溢出
+        editorHexReserve(E.hexLen + (size_t)n);    // 扩容字节缓冲区
+        memcpy(E.hexData + E.hexLen, chunk, (size_t)n);    // 保留原始字节
+        E.hexLen += (size_t)n;    // 更新实际长度
+    }
+    struct stat readEnd;    // 读取结束时的文件快照
+    if (!error && fstat(fd, &readEnd) < 0) error = errno;    // 检查文件属性
+    if (!error && !editorSameFile(&E.fileSnapshot, &readEnd)) error = EAGAIN;    // 拒绝读取期间变化的文件
+    if (close(fd) < 0 && !error) error = errno;    // 关闭文件并检查错误
+    if (error) { errno = error; return -1; }    // 由调用方清理临时缓冲区
+    if (editorBinaryExtension() || !editorBytesAreText() || !editorHexTextFits()) {    // 检测二进制内容
+        E.hexView = E.hexChanged = 1;    // 启用十六进制视图
+    } else editorBuildTextFromHex();    // 建立文本行缓冲区
+    return 0;    // 文件读取完成
+}
 
-    int inputfd = open(filename, O_RDONLY | O_NONBLOCK);    // 非阻塞打开，避免 FIFO 等特殊文件卡住
-    FILE *fp = NULL;    // 文件类型检查通过后建立文件流    // 以只读方式打开文件
-    if (inputfd < 0) {    // 检查文件是否打开成功
-        if (errno != ENOENT) die("打开失败");    // 权限不足等错误不能当成新文件处理
-        char *path = editorNewFilePath(filename);    // 解析并检查尚不存在的新文件路径
-        if (!path) die("无法新建文件");    // 父目录不存在或目标无效时报告真实错误
-        free(E.filename);    // 释放原先保存的文件名字符串
-        E.filename = path;    // 保存已经验证的绝对路径
-        E.newfile = 1;    // 标记当前缓冲区尚未创建到磁盘
-        E.hexView = editorBinaryExtension();    // 常见二进制新文件也使用 HEX 视图
-        return;    // 进入空白编辑缓冲区，不立即创建文件
-    }    // 结束打开失败处理
-    if (fstat(inputfd, &E.fileSnapshot) < 0) { close(inputfd); die("读取文件属性失败"); }    // 记录实际打开文件的快照
-    if (!S_ISREG(E.fileSnapshot.st_mode)) { close(inputfd); errno = ENOTSUP; die("仅支持普通文件"); }    // 拒绝目录、FIFO 和设备文件
-    E.snapshotValid = 1;    // 已建立文件快照
-    fp = fdopen(inputfd, "r");    // 将文件描述符交给标准文件流
-    if (!fp) { close(inputfd); die("fdopen"); }    // 创建文件流失败时关闭描述符
-    E.newfile = 0;    // 已成功打开磁盘上的现有文件
-
-    unsigned char chunk[65536];    // 使用固定大小块读取，避免将二进制内容当成字符串
-    size_t n;    // 保存每次实际读取的字节数
-    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {    // 按原始字节读取文件
-        if (n >= SIZE_MAX - E.hexLen) { errno = EOVERFLOW; die("文件过大"); }    // 预留 EOF 光标并防止长度溢出
-        editorHexReserve(E.hexLen + n);    // 保证缓冲区能够容纳新数据
-        memcpy(E.hexData + E.hexLen, chunk, n);    // 保留包括 NUL 在内的全部字节
-        E.hexLen += n;    // 更新文件长度
-    }    // 结束文件读取
-    if (ferror(fp) || !feof(fp)) die("读取文件失败");    // 检查读取错误
-    struct stat readEnd;    // 记录读取完成后的文件快照
-    if (fstat(fileno(fp), &readEnd) < 0 || !editorSameFile(&E.fileSnapshot, &readEnd)) { errno = EAGAIN; die("文件在读取期间发生变化"); }    // 拒绝不一致的缓冲区
-    if (fclose(fp) == EOF) die("关闭文件失败");    // 检查文件流关闭结果
-    if (editorBinaryExtension() || !editorBytesAreText() || !editorHexTextFits()) {    // 根据扩展名、字节和行长度自动选择视图
-        E.hexView = E.hexChanged = 1;    // 二进制文件直接进入 HEX 模式
-    } else editorBuildTextFromHex();    // 普通文本恢复原有编辑方式
-}    // 结束当前函数
-
-// 保存文件
 static void editorSave(void) {    // 通过临时文件安全保存当前编辑缓冲区
     // 没有修改时不重复写入文件
+    if (!E.filename) { editorSetStatusMessage(" No file to save: :edit <file>"); return; }    // 空工作区没有保存目标
     if (!E.dirty && !E.newfile) {    // 现有文件未修改才跳过保存，新文件即使为空也允许创建
         editorSetStatusMessage(" No changes to save");    // 在消息栏提示无需保存
         return;    // 结束本次保存操作
@@ -1223,7 +1248,7 @@ static void editorSave(void) {    // 通过临时文件安全保存当前编辑�
     if (fd == -1) goto failed;    // 创建失败则进入清理分支
     created = 1;    // 记录临时文件已经创建
 
-    // 逐行写入原始字符 chars，而不是展开 Tab 后的 render
+    // 逐行写入原始字符 chars，保持原始 Tab 和换行
     if (E.hexView) {    // HEX 模式直接保存原始字节，不经过文本编码或换行处理
         if (writeFull(fd, (const char *)E.hexData, E.hexLen) < 0) goto failed;    // 安全写入包括 NUL 在内的完整缓冲区
         len = E.hexLen;    // 记录真实写入字节数
@@ -1401,6 +1426,7 @@ static const char *editorSyntaxToColor(unsigned char hl) {    // 将语法分类
 static void editorSyntaxClear(void) {    // 遍历行数组，释放上次解析产生的高亮信息
     for (int i = 0; i < E.numrows; i++) {    // 依次访问每条真实文本行
         free(E.row[i].hl);    // 释放旧的逐字节高亮数组，NULL 也可以安全释放
+        E.row[i].hlCapacity = 0;    // 清除高亮容量
         E.row[i].hl = NULL;    // 清空指针，防止访问已经释放的数组
     }    // 结束行遍历
 }    // 结束当前函数
@@ -1412,6 +1438,9 @@ static void editorSyntaxResetTree(void) {    // 文件超限或解析器退出�
     E.syntaxTree = NULL;    // 清空树指针
     free(E.syntaxSource);    // 释放旧文本快照
     E.syntaxSource = NULL;    // 清空快照指针
+    free(E.syntaxScratch);    // 释放备用源码缓冲区
+    E.syntaxScratch = NULL;    // 清空备用缓冲区指针
+    E.syntaxCapacity = E.syntaxScratchCapacity = 0;    // 重置双缓冲容量
     E.syntaxLength = 0;    // 重置字节数
 }    // 结束解析缓存释放
 
@@ -1476,11 +1505,6 @@ static int editorInitTreeSitter(void) {    // 只为 .c 和 .h 文件启动 Tree
         editorSetStatusMessage(" Tree-sitter query error %d at %u", (int)errorType, (unsigned int)errorOffset);    // 报告错误类型和位置
         return -1;    // 保留原来的普通文本编辑功能
     }    // 结束 Query 检查
-    if (atexit(editorFreeSyntax) != 0) {    // 注册退出时的语法资源清理函数
-        editorFreeSyntax();    // 初始化失败时立即释放资源
-        editorSetStatusMessage(" Tree-sitter: initialization failed");    // 提示高亮无法启用
-        return -1;    // 继续普通文本编辑
-    }    // 结束退出回调注册检查
     E.syntaxDirty = 1;    // 首次绘制之前必须解析当前文本
     return 1;    // C 语言高亮初始化成功
 }    // 结束当前函数
@@ -1542,7 +1566,6 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
     if (!E.syntaxDirty) return;    // 缓存有效时直接返回
     E.syntaxDirty = 0;    // 普通文本模式也消费修改标记，避免每帧重复绘制
     if (!E.parser) return;    // 普通文本不执行 Tree-sitter 解析
-    editorSyntaxClear();    // 释放可能已因编辑失效的旧行高亮
     size_t len = 0;    // 统计原始文件的总字节数
     for (int i = 0; i < E.numrows; i++) {    // 逐行计算文本长度及实际换行符长度
         erow *row = &E.row[i];    // 获取当前行
@@ -1550,6 +1573,7 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
         size_t n = (size_t)row->size + eol;    // 计算当前行在原始文件中的字节长度
         if (n > SYNTAX_MAX_BYTES - len) {    // 限制解析尺寸，同时避免整数溢出
             if (!E.syntaxLimited) editorSetStatusMessage(" Tree-sitter paused: file exceeds 4 MiB");    // 只在首次超过限制时提示
+            editorSyntaxClear();    // 停用语法解析时清除旧颜色
             editorSyntaxResetTree();    // 文件超限时丢弃旧树，避免恢复后复用过期数据
             E.syntaxLimited = 1;    // 记录大文件暂停状态
             return;    // 保留普通文本显示及全部编辑功能
@@ -1558,33 +1582,46 @@ static void editorUpdateSyntax(void) {    // 只在文本变化时运行，不�
     }    // 结束长度统计
     if (E.syntaxLimited) editorSetStatusMessage(" Tree-sitter C resumed");    // 文本重新缩小到限制以内时提示恢复
     E.syntaxLimited = 0;    // 清除大文件暂停状态
-    if (len == 0) { editorSyntaxResetTree(); return; }    // 空文件无需保留旧树    // 空文件没有需要高亮的字节
-    char *source = xmalloc(len + 1);    // 申请连续的原始源代码缓冲区
+    if (len == 0) { editorSyntaxClear(); editorSyntaxResetTree(); return; }    // 空文件无需保留旧树    // 空文件没有需要高亮的字节
+    if (len + 1 > E.syntaxScratchCapacity) {    // 仅在容量不足时扩展源码拼接缓存
+        E.syntaxScratchCapacity = editorGrowCapacity(E.syntaxScratchCapacity, len + 1);    // 几何扩容
+        E.syntaxScratch = xrealloc(E.syntaxScratch, E.syntaxScratchCapacity);    // 复用解析输入空间
+    }    // 结束容量检查
+    char *source = E.syntaxScratch;    // 本轮使用备用缓冲区    // 申请连续的原始源代码缓冲区
     size_t pos = 0;    // 记录源代码缓冲区的写入位置
     for (int i = 0; i < E.numrows; i++) {    // 将行数组重新组合成实际文件内容
         erow *row = &E.row[i];    // 获取待复制的行
-        memcpy(source + pos, row->chars, (size_t)row->size);    // 复制原始 UTF-8 字节，不使用 Tab 展开后的 render
+        memcpy(source + pos, row->chars, (size_t)row->size);    // 复制原始 UTF-8 字节，保留 Tab
         pos += (size_t)row->size;    // 更新源代码缓冲区偏移
         if (row->eol == EOL_CRLF) source[pos++] = '\r';    // 保留 CRLF 中的 CR 字节
         if (row->eol != EOL_NONE) source[pos++] = '\n';    // 保留 LF 或 CRLF 中的 LF 字节
     }    // 结束源代码拼接
     source[pos] = '\0';    // 补充结束符，解析仍然使用明确字节长度
     editorSyntaxEdit(source, len);    // 使用新旧文本差异更新旧树
-    TSTree *tree = ts_parser_parse_string(E.parser, E.syntaxTree, source, (uint32_t)len);    // 复用旧树执行增量解析    // 本版采用全文解析，不传入未经编辑的旧语法树
-    editorSyntaxResetTree();    // 解析完成后释放旧树与旧文本
-    if (tree) {    // 成功解析后保存新的缓存
-        E.syntaxTree = tree;    // 保存最新语法树
-        E.syntaxSource = source;    // 接管原始文本快照的内存
-        E.syntaxLength = len;    // 记录快照字节数
-    } else free(source);    // 解析失败时释放新文本    // 解析完成后释放临时源代码缓冲区
-    if (!tree) {    // 无法生成语法树时保持普通文本模式
+    TSTree *tree = ts_parser_parse_string(E.parser, E.syntaxTree, source, (uint32_t)len);    // 复用经过编辑位置修正的旧树执行增量解析
+    if (E.syntaxTree) ts_tree_delete(E.syntaxTree);    // 本轮解析完成后释放旧语法树
+    E.syntaxTree = tree;    // 保存最新解析树或失败状态
+    if (tree) {    // 成功时交换两块源码缓冲区
+        E.syntaxScratch = E.syntaxSource;    // 上一轮的快照作为下一轮备用空间
+        E.syntaxSource = source;    // 本轮输入成为新的文本快照
+        size_t oldCapacity = E.syntaxCapacity;    // 保存旧快照容量
+        E.syntaxCapacity = E.syntaxScratchCapacity;    // 更新新快照容量
+        E.syntaxScratchCapacity = oldCapacity;    // 更新备用空间容量
+        E.syntaxLength = len;    // 记录快照长度
+    }    // 结束成功交换
+    if (!tree) {
+        editorSyntaxClear();    // 解析失败时不保留过期高亮
+        editorSyntaxResetTree();    // 清理不再有效的解析快照    // 无法生成语法树时保持普通文本模式
         editorSetStatusMessage(" Tree-sitter: parse failed");    // 提示解析失败，不影响用户编辑及保存
         return;    // 本次不绘制高亮
     }    // 结束解析结果检查
     for (int i = 0; i < E.numrows; i++) {    // 为每条真实文本行建立高亮缓存
         erow *row = &E.row[i];    // 获取当前行结构体
         if (row->size == 0) continue;    // 空行没有任何需要着色的原始字节
-        row->hl = xmalloc((size_t)row->size);    // 每个原始字节分配一个颜色编号
+        if ((size_t)row->size > row->hlCapacity) {    // 仅在容量不足时分配高亮数组
+            row->hlCapacity = editorGrowCapacity(row->hlCapacity, (size_t)row->size);    // 几何扩容
+            row->hl = xrealloc(row->hl, row->hlCapacity);    // 复用旧缓存
+        }    // 完成容量检查
         memset(row->hl, HL_NORMAL, (size_t)row->size);    // 默认全部使用普通文本颜色
     }    // 结束缓存初始化
     TSQueryCursor *cursor = ts_query_cursor_new();    // 创建本次解析使用的查询游标
@@ -1637,7 +1674,7 @@ static void editorEnterHex(void) {    // 从当前未保存的文本缓冲区切
         if (row->eol != EOL_NONE) E.hexData[E.hexLen++] = '\n';    // 恢复真实 LF 字节
         editorFreeRow(row);    // 释放已经复制的行资源
     }    // 结束原始字节拼接
-    free(E.row); E.row = NULL; E.numrows = 0; rowCapacity = 0;    // 释放文本行数组
+    free(E.row); E.row = NULL; E.numrows = 0; E.rowCapacity = 0;    // 释放文本行数组
     memset(E.encodingCounts, 0, sizeof(E.encodingCounts));    // 重置文本编码统计
     editorSyntaxResetTree();    // 丢弃旧语法树，保留解析器以便返回文本
     E.hexPos = cursor; E.hexTop = 0; E.hexNibble = -1;    // 初始化十六进制导航位置
@@ -1664,11 +1701,11 @@ static int editorHexAddressWidth(void) {    // 根据文件大小决定偏移地
 
 static int editorHexPrefix(void) {    // 计算偏移地址及分隔符占用的列数
     int width = editorHexAddressWidth() + 2;    // 地址后保留两个空格
-    return E.screencols >= width + 2 ? width : 0;    // 极窄窗口优先保留字节显示
+    return G.screencols >= width + 2 ? width : 0;    // 极窄窗口优先保留字节显示
 }    // 结束前缀宽度计算
 
 static int editorHexColumns(void) {    // 根据终端宽度自适应每行字节数
-    int room = E.screencols - editorHexPrefix();    // 扣除可见偏移地址
+    int room = G.screencols - editorHexPrefix();    // 扣除可见偏移地址
     if (room >= 48) return 16;    // 宽窗口显示十六个字节
     if (room >= 24) return 8;    // 中等窗口显示八个字节
     if (room >= 12) return 4;    // 窄窗口显示四个字节
@@ -1676,7 +1713,7 @@ static int editorHexColumns(void) {    // 根据终端宽度自适应每行字�
 }    // 结束布局计算
 
 static int editorHexHeight(void) {    // 第一行固定为列标题，其余行才显示数据
-    return E.screenrows > 1 ? E.screenrows - 1 : 0;    // 不改变普通文本区及底部状态栏的行数
+    return G.screenrows > 1 ? G.screenrows - 1 : 0;    // 不改变普通文本区及底部状态栏的行数
 }    // 结束 HEX 可见数据高度计算
 
 static void editorHexScroll(void) {    // 将十六进制光标保持在窗口可见范围内
@@ -1695,50 +1732,70 @@ static void editorScroll(void) {    // 根据实际显示列和行号更新滚�
     if (E.cy < E.numrows) E.rx = editorRowCxToRx(&E.row[E.cy], E.cx);    // 真实行中将字节位置转换为显示列
 
     int last = editorLastRow();    // 取得最大可达文件行号
-    int maxoff = last >= E.screenrows - 1 ? last - (E.screenrows - 1) : 0;    // 计算新窗口高度下的最大合理行偏移
+    int maxoff = last >= G.screenrows - 1 ? last - (G.screenrows - 1) : 0;    // 计算新窗口高度下的最大合理行偏移
     if (E.rowoff > maxoff) E.rowoff = maxoff;    // 窗口放大时自动补齐上方可见文本，避免多余空白
     if (E.cy < E.rowoff) E.rowoff = E.cy;    // 光标移到窗口上方时向上滚动
-    if (E.cy - E.rowoff >= E.screenrows) E.rowoff = E.cy - E.screenrows + 1;    // 光标移到窗口下方时向下滚动
+    if (E.cy - E.rowoff >= G.screenrows) E.rowoff = E.cy - G.screenrows + 1;    // 光标移到窗口下方时向下滚动
     if (E.rx < E.coloff) E.coloff = E.rx;    // 光标位于可视区域左侧时向左滚动
-    if (E.rx - E.coloff >= E.screencols) E.coloff = E.rx - E.screencols + 1;    // 光标位于可视区域右侧时向右滚动
+    if (E.rx - E.coloff >= G.screencols) E.coloff = E.rx - G.screencols + 1;    // 光标位于可视区域右侧时向右滚动
     if (E.cy < E.numrows && E.cx < E.row[E.cy].size) { // 检查光标右侧是否还有字符
         erow *row = &E.row[E.cy];                    // 获取当前真实行
         int width, cp;                              // 保存当前单元的显示宽度和码点
         utf8Unit(row->chars + E.cx, row->size - E.cx, E.rx, &width, &cp); // 计算光标处字符宽度
-        if (width <= E.screencols && width > E.screencols - (E.rx - E.coloff)) // 宽字符能放入窗口但当前空间不足
-            E.coloff = E.rx - (E.screencols - width); // 向右滚动到能显示完整字符的位置
+        if (width <= G.screencols && width > G.screencols - (E.rx - E.coloff)) // 宽字符能放入窗口但当前空间不足
+            E.coloff = E.rx - (G.screencols - width); // 向右滚动到能显示完整字符的位置
     }    // 结束当前代码块
 }    // 结束当前函数
 
 // 追加空格，用于宽字符被水平窗口边界截断时填充其可见部分
 static void editorDrawSpaces(abuf *ab, int count) {    // 追加空格，用于宽字符被水平窗口边界截断时填充其可见部分
-    for (int j = 0; j < count; j++) abAppend(ab, " ", 1); // 逐列填充而不输出半个汉字
+    static const char spaces[] = "                                                                ";    // 固定空格块
+    while (count > 0) {    // 分块追加而非逐字符调用
+        int n = count > (int)sizeof(spaces) - 1 ? (int)sizeof(spaces) - 1 : count;    // 本次追加长度
+        abAppend(ab, spaces, (size_t)n);    // 批量填充空白
+        count -= n;    // 更新剩余列数
+    }    // 完成空格输出
 }    // 结束当前函数
 
 // 从指定字节位置查找下一个不重叠的字面匹配（不修改原始文本）
 static int editorFindInRow(const erow *row, int start) {    // 返回匹配的原始 UTF-8 字节偏移
     if (E.searchLen == 0 || E.searchLen > row->size) return -1;    // 空查询和过长查询不匹配
-    for (int i = start; i <= row->size - E.searchLen; i++) {    // 按字节扫描，允许文本包含 NUL
-        if ((unsigned char)row->chars[i] != (unsigned char)E.search[0]) continue;    // 首字节不同则直接跳过
-        if (memcmp(row->chars + i, E.search, (size_t)E.searchLen) == 0) return i;    // 字面匹配完整 UTF-8 查询
-    }    // 结束行内扫描
+    int last = row->size - E.searchLen;    // 最后一个合法匹配起点
+    while (start <= last) {    // 在剩余候选范围中搜索
+        const char *p = memchr(row->chars + start, (unsigned char)E.search[0], (size_t)(last - start + 1));    // 使用系统优化的字节扫描
+        if (!p) break;    // 不存在首字节时直接结束
+        int i = (int)(p - row->chars);    // 转换为原始字节偏移
+        if (memcmp(p, E.search, (size_t)E.searchLen) == 0) return i;    // 确认完整匹配
+        start = i + 1;    // 继续搜索下一候选
+    }    // 结束字节搜索
     return -1;    // 本行没有更多匹配
 }    // 结束行内搜索函数
 
 // 按原始编辑单元裁剪渲染文本，保证不会在 UTF-8 序列或宽字符内部切断
 static void editorDrawRow(abuf *ab, erow *row) {    // 按原始编辑单元裁剪渲染文本，保证不会在 UTF-8 序列或宽字符内部切断
-    int rx = 0, idx = 0;                       // 分别记录显示列及渲染字节偏移
+    if (row->simpleAscii && !row->hl && !E.searchLen) {    // 无语法及搜索高亮时批量输出可见 ASCII
+        if (E.coloff < row->size) {    // 仅访问实际可见部分
+            int n = row->size - E.coloff;    // 剩余字节数与列数一致
+            if (n > G.screencols) n = G.screencols;    // 限制在窗口宽度内
+            abAppend(ab, row->chars + E.coloff, (size_t)n);    // 单次复制替代逐字符追加
+        }    // 结束可见范围检查
+        return;    // 普通 ASCII 行无需执行 Unicode 渲染流程
+    }    // 结束批量绘制快速路径
+    int rx = 0;    // 当前原始字符的显示列
     unsigned char current = HL_NORMAL;         // 每行开始时使用默认前景色
     int match = editorFindInRow(row, 0);    // 获取本行第一个搜索匹配
     int searchStyle = 0;    // 0 普通背景，1 其他匹配，2 当前匹配
     const char *lineBG = E.cy < E.numrows && row == &E.row[E.cy] ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;    // 保存原始行背景，搜索颜色结束时恢复
-    for (int j = 0; j < row->size;) {           // 按原始文本的单元遍历渲染结果
+    int start = row->simpleAscii && !E.searchLen ? (E.coloff < row->size ? E.coloff : row->size) : 0;    // 无搜索时直接跳过不可见 ASCII 前缀
+    rx = start;    // ASCII 字节位置与显示列一致
+    for (int j = start; j < row->size;) {           // 按原始文本的单元遍历渲染结果
         int width, cp;                         // 保存当前单元的实际显示宽度
-        int n = utf8Unit(row->chars + j, row->size - j, rx, &width, &cp); // 获取单元
-        int bytes = cp == '\t' ? width : utf8Width(cp) < 0 ? 1 : n + (utf8Width(cp) == 0); // 对应渲染字节数
+        int n;    // 当前编辑单元的原始字节数
+        if (row->simpleAscii) { n = width = 1; cp = (unsigned char)row->chars[j]; }    // 普通 ASCII 无须解码
+        else n = utf8Unit(row->chars + j, row->size - j, rx, &width, &cp);    // 保留完整 Unicode 单元
         int left = rx - E.coloff;              // 单元起点相对于可视区域的位置
         int right = left + width;              // 单元终点（不包含）相对于可视区域的位置
-        if (left >= E.screencols) break;        // 完全位于屏幕右侧时结束绘制
+        if (left >= G.screencols) break;        // 完全位于屏幕右侧时结束绘制
         while (match >= 0 && match + E.searchLen <= j) match = editorFindInRow(row, match + E.searchLen);    // 跳过当前编辑单元之前的匹配
         if (right > 0) {                       // 忽略完全位于屏幕左侧的单元
             int style = 0;    // 默认保留语法前景色和当前行背景
@@ -1756,16 +1813,23 @@ static void editorDrawRow(abuf *ab, erow *row) {    // 按原始编辑单元裁�
             }    // 结束前景切换
             searchStyle = style;    // 保存当前搜索样式
             current = hl;    // 保存当前语法颜色
-            if (left >= 0 && right <= E.screencols) { // 单元完整落在可视区域
-                abAppend(ab, row->render + idx, (size_t)bytes); // 输出完整 UTF-8 渲染序列
+            if (left >= 0 && right <= G.screencols) { // 单元完整落在可视区域
+                if (cp == '	') editorDrawSpaces(ab, width);    // 仅展开可见 Tab
+                else {    // 原始字符直接输出，控制字符安全替换
+                    int w = utf8Width(cp);    // 获取实际码点宽度
+                    if (w < 0) abAppend(ab, "?", 1);    // 非法或控制字符使用占位符
+                    else {    // 输出完整 UTF-8 编辑单元
+                        if (w == 0) abAppend(ab, "?", 1);    // 孤立零宽字符使用可见基底
+                        abAppend(ab, row->chars + j, (size_t)n);    // 无须复制整行渲染缓冲区
+                    }    // 结束字符输出
+                }    // 结束 Tab 或文本输出
             } else {                           // 单元被窗口左侧或右侧边界截断
                 int begin = left < 0 ? 0 : left; // 计算可见起点
-                int end = right > E.screencols ? E.screencols : right; // 计算可见终点
+                int end = right > G.screencols ? G.screencols : right; // 计算可见终点
                 editorDrawSpaces(ab, end - begin); // 用空格占据可见列而不输出半个字符
             }    // 结束当前代码块
         }    // 结束当前代码块
         rx += width;                          // 前进实际显示列数
-        idx += bytes;                         // 前进渲染字节数
         j += n;                               // 前进原始文本字节数
     }    // 结束当前代码块
     if (searchStyle) abAppend(ab, lineBG, strlen(lineBG));    // 行尾恢复原始行背景，防止影响其他行
@@ -1782,7 +1846,7 @@ static void editorPosition(abuf *ab, int row, int col) {    // 将终端绘制�
 // 绘制指定范围的屏幕文本行（起点包含，终点不包含）
 static void editorDrawRows(abuf *ab, int begin, int end) {    // 滚动时只绘制新露出的行，全文修改时仍可完整绘制
     for (int y = begin; y < end; y++) {    // 逐行绘制指定可见区域
-        editorPosition(ab, y + 1, 1);    // 独立定位到本行第一列，避免自动折行错位
+        editorPosition(ab, y + 2, 1);    // 独立定位到本行第一列，避免自动折行错位
         int active = y + E.rowoff == E.cy;    // 判断是否为当前编辑光标所在行
         if (active) abAppend(ab, MOCHA_SURFACE_BG, sizeof(MOCHA_SURFACE_BG) - 1);    // 设置当前行背景，保留语法前景色
         abAppend(ab, "\x1b[2K", 4);    // 使用当前背景清除整行，包含文本后的空白区域
@@ -1797,10 +1861,10 @@ static void editorDrawRows(abuf *ab, int begin, int end) {    // 滚动时只绘
 // 使用终端滚动区域移动已显示的文本，不影响底部状态栏和消息栏
 static void editorDrawScroll(abuf *ab, int delta) {    // delta 为新旧行偏移之差，调用前保证绝对值小于屏幕高度
     char buf[64];    // 保存滚动区域和行数控制序列
-    int n = snprintf(buf, sizeof(buf), "\x1b[1;%dr\x1b[1;1H\x1b[%d%c\x1b[r",    // 设置文本区边界、滚动并恢复整个屏幕的区域
-                     E.screenrows, delta > 0 ? delta : -delta, delta > 0 ? 'S' : 'T');    // S 向上移动屏幕内容，T 向下移动
+    int n = snprintf(buf, sizeof(buf), "\x1b[2;%dr\x1b[2;1H\x1b[%d%c\x1b[r",    // 设置文本区边界、滚动并恢复整个屏幕的区域
+                     G.screenrows + 1, delta > 0 ? delta : -delta, delta > 0 ? 'S' : 'T');    // S 向上移动屏幕内容，T 向下移动
     if (n > 0 && (size_t)n < sizeof(buf)) abAppend(ab, buf, (size_t)n);    // 输出有效的 DECSTBM、SU 或 SD 序列
-    if (delta > 0) editorDrawRows(ab, E.screenrows - delta, E.screenrows);    // 向下浏览时补画底部新行
+    if (delta > 0) editorDrawRows(ab, G.screenrows - delta, G.screenrows);    // 向下浏览时补画底部新行
     else editorDrawRows(ab, 0, -delta);    // 向上浏览时补画顶部新行
 }    // 结束局部滚动绘制
 
@@ -2003,40 +2067,133 @@ static const char *editorBatteryIcon(int percent, int charging) {    // 返回�
 
 // 格式化采样结果，方便刷新缓存及单元测试
 static void editorFormatBattery(batterySample sample) {    // 将电量和功率转成状态栏标签
-    E.powerDirection = !sample.powerValid || !sample.directionKnown ? 0 : (sample.watts > 0.0) - (sample.watts < 0.0);    // 单独保存真实充放电方向，避免绝对值丢失符号信息
-    E.batteryIcon = editorBatteryIcon(sample.percent, E.powerDirection > 0);    // 充电时显示闪电图标，其余状态显示普通图标
-    if (sample.percent >= 0) snprintf(E.batteryText, sizeof(E.batteryText), "%d%%", sample.percent);    // 输出电量百分比，图标由绘制函数单独输出
-    else snprintf(E.batteryText, sizeof(E.batteryText), "--");    // 电量不可用时使用占位符
-    if (!sample.powerValid) snprintf(E.powerText, sizeof(E.powerText), "--");    // 没有可靠数据时不假设功率为零
+    G.powerDirection = !sample.powerValid || !sample.directionKnown ? 0 : (sample.watts > 0.0) - (sample.watts < 0.0);    // 单独保存真实充放电方向，避免绝对值丢失符号信息
+    G.batteryIcon = editorBatteryIcon(sample.percent, G.powerDirection > 0);    // 充电时显示闪电图标，其余状态显示普通图标
+    if (sample.percent >= 0) snprintf(G.batteryText, sizeof(G.batteryText), "%d%%", sample.percent);    // 输出电量百分比，图标由绘制函数单独输出
+    else snprintf(G.batteryText, sizeof(G.batteryText), "--");    // 电量不可用时使用占位符
+    if (!sample.powerValid) snprintf(G.powerText, sizeof(G.powerText), "--");    // 没有可靠数据时不假设功率为零
     else {    // 有效功率统一显示绝对值，不再用正负号区分充放电
         double watts = sample.watts < 0.0 ? -sample.watts : sample.watts;    // 将放电负功率转换为正的显示数值
         if (watts < 0.005) watts = 0.0;    // 避免负零并保持两位小数的舍入一致
-        snprintf(E.powerText, sizeof(E.powerText), sample.directionKnown ? "%.2f" : "%.2f?", watts);    // 保留方向未知的问号提示，不添加正负号
+        snprintf(G.powerText, sizeof(G.powerText), sample.directionKnown ? "%.2f" : "%.2f?", watts);    // 保留方向未知的问号提示，不添加正负号
     }    // 结束功率显示格式化
 }    // 结束电池标签格式化函数
 
-// 更新系统状态缓存；时钟、电量及电池功率均按秒更新
+// 系统级资源采样 ------------------------------------------------------------
+static int editorUsagePercent(long double used, long double total) {    // 把有效的资源计数转换为整数百分比
+    if (total <= 0 || used < 0 || used > total) return -1;    // 不把无效数据伪装成零使用率
+    return (int)(used * 100.0L / total + 0.5L);    // 四舍五入至整数百分比
+}    // 结束百分比计算
+
+static int editorCpuUsage(void) {    // 以相邻两次采样的累计 CPU 时间差计算系统使用率
+    static uint64_t previous[8];    // 缓存上次各类 CPU 时间计数
+    static int ready;    // 首次查询仅建立计算基准
+    uint64_t current[8] = {0};    // 当前累计计数（不重复统计 Linux guest 时间）
+#if defined(__APPLE__)    // macOS 使用 Mach host 统计
+    host_cpu_load_info_data_t info;    // 保存系统累计 CPU tick
+    mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;    // 指定结构长度
+    mach_port_t host = mach_host_self();    // 获取本机 host 端口
+    kern_return_t result = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count);    // 查询所有逻辑核心累计时间
+    mach_port_deallocate(mach_task_self(), host);    // 释放本次获取的端口引用
+    if (result != KERN_SUCCESS || count < HOST_CPU_LOAD_INFO_COUNT) { ready = 0; return -1; }    // 查询失败时重建基准
+    current[0] = info.cpu_ticks[CPU_STATE_USER];    // 用户态时间
+    current[1] = info.cpu_ticks[CPU_STATE_NICE];    // 调整优先级后的用户态时间
+    current[2] = info.cpu_ticks[CPU_STATE_SYSTEM];    // 内核态时间
+    current[3] = info.cpu_ticks[CPU_STATE_IDLE];    // 空闲时间
+#elif defined(__linux__)    // Linux 读取 procfs 中第一行的系统累计时间
+    FILE *fp = fopen("/proc/stat", "r");    // 打开系统统计文件
+    if (!fp) { ready = 0; return -1; }    // 无可用数据时重建基准
+    unsigned long long ticks[8] = {0};    // 保存 user、nice、system、idle、iowait、irq、softirq、steal
+    int fields = fscanf(fp, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &ticks[0], &ticks[1], &ticks[2], &ticks[3], &ticks[4], &ticks[5], &ticks[6], &ticks[7]);    // 读取非 guest 计数
+    fclose(fp);    // 释放文件描述符
+    if (fields < 4) { ready = 0; return -1; }    // 至少需要四个基本计数
+    for (int i = 0; i < 8; i++) current[i] = ticks[i];    // 转换为统一的累计时间数组
+#else    // 不支持的平台保留未知状态
+    return -1;    // 不猜测系统使用率
+#endif    // 结束 CPU 平台选择
+    long double total = 0, busy = 0;    // 使用宽浮点累计差值，避免整数加法溢出
+    int valid = ready;    // 首次采样没有时间差
+    for (int i = 0; i < 8; i++) {    // 逐项计算累计时间差
+        if (current[i] < previous[i]) valid = 0;    // 计数回绕或重置时重新建立基准
+        else {    // 当前累计值有效
+            uint64_t delta = current[i] - previous[i];    // 获取采样期间经过的 tick
+            total += delta;    // 累计全部 CPU 时间
+            if (i != 3 && i != 4) busy += delta;    // 排除 idle 与 Linux iowait
+        }    // 结束差值计算
+        previous[i] = current[i];    // 保存当前计数用于下一次采样
+    }    // 结束遍历
+    ready = 1;    // 已经有了新的采样基准
+    return valid ? editorUsagePercent(busy, total) : -1;    // 返回所有逻辑核心的整体忙碌比例
+}    // 结束 CPU 采样
+
+static int editorRamUsage(void) {    // 查询系统物理内存使用率
+#if defined(__APPLE__)    // macOS 使用 Mach VM 统计及物理内存总量
+    static uint64_t total;    // macOS 物理内存总量在进程生命周期内缓存
+    size_t length = sizeof(total);    // 指定 sysctl 输出长度
+    if (!total && (sysctlbyname("hw.memsize", &total, &length, NULL, 0) != 0 || !total)) { total = 0; return -1; }    // 读取物理内存容量
+    vm_statistics64_data_t vm;    // 保存虚拟内存页面统计
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;    // 指定统计结构长度
+    static vm_size_t page;    // 页面大小为系统常量，只需成功查询一次
+    mach_port_t host = mach_host_self();    // 获取本机 host 端口
+    kern_return_t result = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);    // 获取 VM 页面计数
+    kern_return_t pageResult = page ? KERN_SUCCESS : host_page_size(host, &page);    // 获取实际页大小，兼容 Intel 和 Apple Silicon
+    mach_port_deallocate(mach_task_self(), host);    // 释放端口引用
+    if (pageResult != KERN_SUCCESS) page = 0;    // 查询失败则允许下一秒重试
+    if (result != KERN_SUCCESS || pageResult != KERN_SUCCESS || count < HOST_VM_INFO64_COUNT || !page) return -1;    // 不使用不完整的页面统计
+    long double used = ((long double)vm.active_count + vm.wire_count + vm.compressor_page_count) * page;    // 近似统计活跃、锁定及压缩内存（不等同活动监视器）
+    return editorUsagePercent(used, total);    // 转换为物理内存百分比
+#elif defined(__linux__)    // Linux 使用 MemAvailable 排除可回收缓存
+    FILE *fp = fopen("/proc/meminfo", "r");    // 打开系统内存统计
+    if (!fp) return -1;    // 无法访问时返回未知
+    unsigned long long total = 0, available = 0;    // 保存同为 KiB 的总量与可用量
+    int found = 0;    // 分别记录两个字段是否读取成功
+    char line[256];    // 保存一行内存统计
+    while (fgets(line, sizeof(line), fp)) {    // 逐行读取直到获取所需字段
+        if (sscanf(line, "MemTotal: %llu kB", &total) == 1) found |= 1;    // 获取物理内存总量
+        if (sscanf(line, "MemAvailable: %llu kB", &available) == 1) found |= 2;    // 获取可用内存估计量
+        if (found == 3) break;    // 不必继续读取其他无关统计
+    }    // 结束读取
+    fclose(fp);    // 释放文件描述符
+    if (found != 3 || available > total) return -1;    // 拒绝缺失或异常的内存统计
+    return editorUsagePercent(total - available, total);    // 以总量减可用量计算使用率
+#else    // 其他系统暂无内存后端
+    return -1;    // 显示未知
+#endif    // 结束内存平台选择
+}    // 结束内存采样
+
+static void editorUpdateResources(void) {    // 与电池共用一秒采样周期
+    int values[] = {editorCpuUsage(), editorRamUsage()};    // 获取两项系统级资源数据
+    for (int i = 0; i < 2; i++) {    // 更新使用率缓存
+        if (G.resourceUsage[i] != values[i]) {    // 只有数值变化时才需要刷新状态栏
+            G.resourceUsage[i] = values[i];    // 保存新的百分比或未知标记
+            G.resourceRevision++;    // 通知普通及 HEX 渲染器资源信息已经变化
+        }    // 结束变化检查
+    }    // 结束缓存更新
+}    // 结束资源采样
+
+// 更新系统状态缓存；时钟、CPU、RAM、电量及电池功率均按秒更新
 static void editorUpdateSystemStatus(void) {    // 不依赖键盘输入也能更新状态栏
     static time_t lastSecond;    // 保存上一次格式化的本地时间秒数
     static int clockReady = 0;    // 标记时钟是否已完成首次查询
     time_t now = time(NULL);    // 获取系统当前时间
     if (!clockReady || now != lastSecond) {    // 秒数变化或首次运行时才格式化时间
         struct tm local;    // 保存转换后的本地时间
-        if (localtime_r(&now, &local) && strftime(E.clockText, sizeof(E.clockText), "%H:%M:%S", &local) != 0) {    // 按系统时区格式化时分秒
+        if (localtime_r(&now, &local) && strftime(G.clockText, sizeof(G.clockText), "%H:%M:%S", &local) != 0) {    // 按系统时区格式化时分秒
             clockReady = 1;    // 标记时钟已初始化
         } else {    // 系统时间不可用时显示占位符
-            snprintf(E.clockText, sizeof(E.clockText), "--:--:--");    // 不显示错误的时间数据
+            snprintf(G.clockText, sizeof(G.clockText), "--:--:--");    // 不显示错误的时间数据
         }    // 结束时间格式化
         lastSecond = now;    // 记录最近一次处理的秒数
     }    // 结束时钟缓存更新
     int64_t tick = editorNowMs();    // 使用单调时钟，不受手动修改系统时间影响
-    if (nextBattery == 0 || tick >= nextBattery) {    // 首次刷新或到达固定的一秒采样期限
-        if (nextBattery == 0) nextBattery = tick;    // 首次采样时建立单调时钟基准
+    if (nextStatusSample == 0 || tick >= nextStatusSample) {    // 首次刷新或到达固定的一秒采样期限
+        if (nextStatusSample == 0) nextStatusSample = tick;    // 首次采样时建立单调时钟基准
         batterySample sample = editorBatterySample();    // 重新查询电量及功率，不复用上一次的 IOKit 属性快照
+        editorUpdateResources();    // 同一秒节拍查询 CPU 与 RAM 使用率
         editorFormatBattery(sample);    // 同时更新两个状态栏标签的缓存
         int64_t done = editorNowMs();    // 获取采样结束时刻，防止系统查询较慢时连续补采
-        nextBattery += ((done - nextBattery) / BATTERY_INTERVAL_MS + 1) * BATTERY_INTERVAL_MS;    // 保持固定的一秒节拍，跳过已错过的周期，不累积查询延迟
-    }    // 结束电池缓存更新
+        nextStatusSample += ((done - nextStatusSample) / STATUS_INTERVAL_MS + 1) * STATUS_INTERVAL_MS;    // 保持固定的一秒节拍，跳过已错过的周期，不累积查询延迟
+    }    // 结束系统资源及电池缓存更新
 }    // 结束系统状态更新函数
 
 #if NERD_FILE_ICONS    // 仅在启用文件图标时编译映射表和查找函数
@@ -2212,7 +2369,7 @@ static void editorDrawStatusIconLabel(abuf *ab, const char *glyph, const char *l
     editorDrawLabel(ab, label, (int)strlen(label));    // 输出原有带空格的 ASCII 标签
 }    // 结束图标标签绘制
 
-// 绘制 Mocha 状态栏（模式、文件图标、文件名、光标位置、编码、大小、电量、功率及时间）
+// 绘制 Mocha 状态栏：左侧仅显示模式，右侧依次显示文件、资源、电源和时间分区
 static void editorDrawStatusBar(struct abuf *ab) {    // 使用颜色分区代替原来的反白状态栏
     char position[80];    // 保存右侧行列信息
     if (E.hexView) snprintf(position, sizeof(position), " 0x%zX/%zX ", E.hexPos, E.hexLen);    // 显示零起始字节偏移和十六进制文件长度
@@ -2220,118 +2377,256 @@ static void editorDrawStatusBar(struct abuf *ab) {    // 使用颜色分区代�
     char encoding[32], fileSize[40], battery[24], power[32], clock[24];    // 保存带有两侧空格的系统信息标签
     snprintf(encoding, sizeof(encoding), " %s ", E.hexView ? "HEX" : editorEncodingName());    // 生成编码标签
     editorFormatFileSize(fileSize, sizeof(fileSize), E.hexView ? E.hexLen : E.textBytes);    // 使用当前缓冲区长度而非磁盘旧大小
-    snprintf(battery, sizeof(battery), " %s ", E.batteryText);    // 生成图标后面的纯 ASCII 电量标签
-    const char *batteryIcon = E.batteryIcon ? E.batteryIcon : "BAT";    // 初次采样前使用安全的文本占位
+    snprintf(battery, sizeof(battery), " %s ", G.batteryText);    // 生成图标后面的纯 ASCII 电量标签
+    const char *batteryIcon = G.batteryIcon ? G.batteryIcon : "BAT";    // 初次采样前使用安全的文本占位
     int iconWidth = strcmp(batteryIcon, "BAT") == 0 ? 3 : NERD_BATTERY_ICON_WIDTH;    // Nerd Fonts Mono 图标占一列，不能按四个 UTF-8 字节计算
     int batteryWidth = 1 + iconWidth + (int)strlen(battery);    // 计入前导空格、图标列和电量标签列
-    snprintf(power, sizeof(power), " %s ", E.powerText);    // 生成功率大小标签，不带正负号
-    snprintf(clock, sizeof(clock), " %s ", E.clockText);    // 生成本地时间标签
+    snprintf(power, sizeof(power), " %s ", G.powerText);    // 生成功率大小标签，不带正负号
+    snprintf(clock, sizeof(clock), " %s ", G.clockText);    // 生成本地时间标签
     int clockWidth = (int)strlen(clock) + editorStatusIconExtra();    // 时钟标签列宽包含图标和额外空格
     int powerWidth = (int)strlen(power) + editorStatusIconExtra();    // 功率标签列宽包含图标和额外空格
-    int right = 0;    // 记录全部可见右侧标签的显示宽度
-    int room = E.screencols > 18 ? E.screencols - 18 : 0;    // 至少为左侧模式及文件名预留十八列
-    int showPosition = (int)strlen(position) <= room;    // 优先保留原来的行列位置
-    if (showPosition) right += (int)strlen(position);    // 计入行列标签的列宽
-    int showEncoding = (int)strlen(encoding) <= room - right;    // 有足够空间才完整显示编码标签
-    if (showEncoding) right += (int)strlen(encoding);    // 计入编码标签的列宽
-    int showClock = clockWidth <= room - right;    // 优先于电量为时钟预留空间
-    if (showClock) right += clockWidth;    // 计入时钟标签的列宽
-    int showBattery = batteryWidth <= room - right;    // 按实际显示列判断电池标签是否能够完整显示
-    if (showBattery) right += batteryWidth;    // 计入图标和百分比的完整列宽
-    int showPower = powerWidth <= room - right;    // 窄窗口空间不足时优先隐藏功率标签
-    if (showPower) right += powerWidth;    // 计入功率标签所需的显示列数
-    int showSize = (int)strlen(fileSize) <= room - right;    // 空间充足时完整显示文件大小
-    if (showSize) right += (int)strlen(fileSize);    // 计入大小标签的 ASCII 列宽
-    int available = E.screencols - right;    // 为左侧模式、文件图标及文件名保留剩余列
-    int used = 0;    // 记录左侧实际使用的显示列
-    if (E.hexView && E.mode != MODE_COMMAND && E.mode != MODE_SEARCH) {    // HEX 模式显示独立的导航或编辑标签
-        const char *style = E.hexEditing ? MOCHA_GREEN_BG MOCHA_DARK : MOCHA_MAUVE_BG MOCHA_DARK;    // 编辑状态绿色、导航状态紫色
-        abAppend(ab, style, strlen(style));    // 应用对应主题色
-        used += editorDrawLabel(ab, E.hexEditing ? " HEX EDIT " : " HEX ", available - used);    // 输出模式标签
-    } else if (E.mode == MODE_INSERT) {    // 插入模式使用绿色标签，与普通模式明显区分
-        abAppend(ab, MOCHA_GREEN_BG MOCHA_DARK, sizeof(MOCHA_GREEN_BG MOCHA_DARK) - 1);    // 设置绿色背景及深色文字
-        used += editorDrawLabel(ab, " INSERT ", available - used);    // 显示插入模式并按窗口宽度裁剪
-    } else if (E.mode == MODE_SEARCH) {    // 搜索模式使用黄色标签
-        abAppend(ab, MOCHA_SEARCH_BG MOCHA_DARK, sizeof(MOCHA_SEARCH_BG MOCHA_DARK) - 1);    // 设置黄色背景与深色文字
-        used += editorDrawLabel(ab, E.hexView ? " HEX SEARCH " : " SEARCH ", available - used);    // 显示搜索模式名称
-    } else if (E.mode == MODE_COMMAND) {    // 命令模式使用紫色标签
-        abAppend(ab, MOCHA_MAUVE_BG MOCHA_DARK, sizeof(MOCHA_MAUVE_BG MOCHA_DARK) - 1);    // 设置紫色背景及深色文字
-        used += editorDrawLabel(ab, " COMMAND ", available - used);    // 在状态栏最左侧显示命令模式
-    } else {    // 普通模式使用蓝色标签
-        abAppend(ab, MOCHA_BLUE_BG MOCHA_DARK, sizeof(MOCHA_BLUE_BG MOCHA_DARK) - 1);    // 设置蓝色背景及深色文字
-        used += editorDrawLabel(ab, " NORMAL ", available - used);    // 显示普通模式并按窗口宽度裁剪
-    }    // 结束模式标签绘制
-    abAppend(ab, MOCHA_SURFACE_BG MOCHA_TEXT, sizeof(MOCHA_SURFACE_BG MOCHA_TEXT) - 1);    // 切换到状态栏主体颜色
-    const char *name = E.filename ? E.filename : "[No Name]";    // 获取当前文件名
-    const char *base = strrchr(name, '/');    // 查找路径中的最后一个分隔符
-    if (base) name = base + 1;    // 状态栏只显示文件基本名称
-    char flags[64];    // 保存文件状态标签
-    snprintf(flags, sizeof(flags), "%s%s", E.newfile ? " [new] " : "", E.dirty ? " [modified] " : "");    // 组合原有状态
-    int flagsWidth = (int)strlen(flags);    // 计算 ASCII 状态标签的显示宽度
-    if (flagsWidth > available - used) flagsWidth = available - used;    // 保证状态标签不会越过窗口
-    int nameLimit = available - used - flagsWidth;    // 剩余空间用于文件名
-    if (nameLimit > 0) {    // 有空间时再显示文件名
-        used += editorDrawLabel(ab, " ", nameLimit);    // 在模式和文件名之间留一列空格
-#if NERD_FILE_ICONS    // 启用 Nerd Fonts 时在文件名前绘制类型图标
-        if (available - used - flagsWidth >= NERD_FILE_ICON_WIDTH + 2) {    // 为图标、空格和至少一列文件名保留空间
-            const struct fileIcon *file = editorFileIcon(name);    // 获取文件类型对应的静态图标和颜色
-            abAppend(ab, file->color, strlen(file->color));    // 设置图标的 Mocha 前景色
-            abAppend(ab, file->glyph, strlen(file->glyph));    // 直接写入完整私用区字符，避免 wcwidth 拒绝图标
-            abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);    // 恢复普通文件名颜色
-            abAppend(ab, " ", 1);    // 在图标和文件名之间留一列空格
-            used += NERD_FILE_ICON_WIDTH + 1;    // 按终端列宽而非 UTF-8 字节数计入图标空间
-        }    // 空间不足时优先保留文件名
-#endif    // 结束文件图标绘制
-        used += editorDrawLabel(ab, name, available - used - flagsWidth);    // 按 Unicode 宽度裁剪文件名
-    }    // 结束文件名绘制
-    abAppend(ab, E.dirty ? MOCHA_PEACH : MOCHA_TEAL, E.dirty ? sizeof(MOCHA_PEACH) - 1 : sizeof(MOCHA_TEAL) - 1);    // 修改状态使用暖色，其他状态使用青色
-    used += editorDrawLabel(ab, flags, available - used);    // 绘制状态标签
-    editorDrawSpaces(ab, available - used);    // 填满剩余状态栏背景
+    const char *resourceNames[] = {"CPU", "RAM"};    // 无 Nerd Fonts 时显示清晰的文字名称
+    const char *resourceIcons[] = {"\uF2DB", "\U000F035B"};    // 芯片与内存条图标
+    const char *resourceColors[] = {MOCHA_BLUE, MOCHA_TEAL};    // 各项使用独立的主题颜色
+    char resources[2][24];    // 缓存两项使用率的 ASCII 标签
+    int resourceWidths[2], showResources[2] = {0};    // 保存每个标签的显示宽度与可见状态
+    for (int i = 0; i < 2; i++) {    // 按当前状态格式化使用率
+        char value[8];    // 保存百分比或 N/A
+        if (G.resourceUsage[i] < 0 || G.resourceUsage[i] > 100) snprintf(value, sizeof(value), "N/A");    // 无有效数据时明确标记不可用
+        else snprintf(value, sizeof(value), "%d%%", G.resourceUsage[i]);    // 输出整数百分比
+        if (NERD_STATUS_ICONS) snprintf(resources[i], sizeof(resources[i]), " %s ", value);    // 图标模式只显示数值
+        else snprintf(resources[i], sizeof(resources[i]), " %s %s ", resourceNames[i], value);    // 纯文本模式保留资源名称
+        resourceWidths[i] = (int)strlen(resources[i]) + editorStatusIconExtra();    // 精确计算图标及标签所占的终端列
+    }    // 结束资源标签准备
+    const char *modeLabel = " NORMAL ";    // 默认普通模式标签
+    const char *modeStyle = MOCHA_BLUE_BG MOCHA_DARK;    // 默认普通模式配色
+    if (E.hexView && E.mode != MODE_COMMAND && E.mode != MODE_SEARCH) {    // HEX 导航与编辑状态
+        modeLabel = E.hexEditing ? " HEX EDIT " : " HEX ";    // 选择当前 HEX 状态名称
+        modeStyle = E.hexEditing ? MOCHA_GREEN_BG MOCHA_DARK : MOCHA_MAUVE_BG MOCHA_DARK;    // 选择对应模式配色
+    } else if (E.mode == MODE_INSERT) {    // 插入模式
+        modeLabel = " INSERT "; modeStyle = MOCHA_GREEN_BG MOCHA_DARK;    // 使用绿色模式块
+    } else if (E.mode == MODE_SEARCH) {    // 搜索模式
+        modeLabel = E.hexView ? " HEX SEARCH " : " SEARCH ";    // 区分文本与 HEX 搜索
+        modeStyle = MOCHA_SEARCH_BG MOCHA_DARK;    // 使用黄色模式块
+    } else if (E.mode == MODE_COMMAND) {    // 命令模式
+        modeLabel = " COMMAND "; modeStyle = MOCHA_MAUVE_BG MOCHA_DARK;    // 使用紫色模式块
+    }    // 结束模式选择
+    int modeWidth = (int)strlen(modeLabel);    // 仅为实际模式名称保留空间，不再预留文件名列
+    int room = G.screencols > modeWidth ? G.screencols - modeWidth : 0;    // 计算模式块之外的可用列
+    int used = 0;    // 累计所有可见信息标签的列宽
+    int showPosition = (int)strlen(position) <= room - used;    // 优先保留光标位置
+    if (showPosition) used += (int)strlen(position);    // 计入位置标签宽度
+    int showClock = clockWidth <= room - used;    // 优先保留实时时钟
+    if (showClock) used += clockWidth;    // 计入时钟宽度
+    int showEncoding = (int)strlen(encoding) <= room - used;    // 完整显示文件编码
+    if (showEncoding) used += (int)strlen(encoding);    // 计入编码宽度
+    int showSize = (int)strlen(fileSize) <= room - used;    // 文件大小只在能够完整显示时输出
+    if (showSize) used += (int)strlen(fileSize);    // 计入文件大小宽度
+    int showBattery = batteryWidth <= room - used;    // 为电池标签保留空间
+    if (showBattery) used += batteryWidth;    // 计入电池宽度
+    int showPower = powerWidth <= room - used;    // 空间不足时隐藏功耗标签
+    if (showPower) used += powerWidth;    // 计入功耗宽度
+    for (int i = 0; i < 2; i++) {    // 依次为 CPU 和 RAM 分配空间
+        if (resourceWidths[i] <= room - used) { showResources[i] = 1; used += resourceWidths[i]; }    // 只绘制完整标签
+    }    // 结束系统标签布局
+    int showNew = E.newfile && 7 <= room - used;    // 新文件状态在有空间时保留，修改状态由 Tabline 圆点表示
+    if (showNew) used += 7;    // 计入新文件标签的列宽
+    abAppend(ab, modeStyle, strlen(modeStyle));    // 绘制左侧模式块
+    editorDrawLabel(ab, modeLabel, G.screencols);    // 极窄终端优先保留模式名称
+    abAppend(ab, MOCHA_SURFACE_BG MOCHA_TEXT, sizeof(MOCHA_SURFACE_BG MOCHA_TEXT) - 1);    // 恢复中间弹性空白区域的背景
+    editorDrawSpaces(ab, room - used);    // 将所有文件与系统信息统一推向状态栏右端
+    if (showPosition || showEncoding || showSize || showNew) {    // 仅在存在可见文件标签时设置文件区颜色
+        abAppend(ab, MOCHA_FILE_INFO_BG MOCHA_TEXT, sizeof(MOCHA_FILE_INFO_BG MOCHA_TEXT) - 1);    // 文件信息共享深紫灰色背景与浅色文字
+    }    // 结束文件信息分区颜色设置
     if (showPosition) {    // 窗口足够宽时绘制右侧光标位置
-        abAppend(ab, MOCHA_BLUE_BG MOCHA_DARK, sizeof(MOCHA_BLUE_BG MOCHA_DARK) - 1);    // 使用蓝色背景突出位置信息
         editorDrawLabel(ab, position, (int)strlen(position));    // 输出行号和实际显示列
     }    // 结束光标位置标签绘制
     if (showEncoding) {    // 有足够空间时显示当前文本编码
-        abAppend(ab, MOCHA_MANTLE_BG MOCHA_TEAL, sizeof(MOCHA_MANTLE_BG MOCHA_TEAL) - 1);    // 使用深色背景和青色编码标签
-        if (E.encodingCounts[ENCODING_INVALID] > 0) abAppend(ab, MOCHA_RED, sizeof(MOCHA_RED) - 1);    // 非法 UTF-8 使用红色警示
+        if (!E.hexView && E.encodingCounts[ENCODING_INVALID] > 0) abAppend(ab, MOCHA_RED, sizeof(MOCHA_RED) - 1);    // 非法 UTF-8 使用浅红色警示以适应深色背景
         editorDrawLabel(ab, encoding, (int)strlen(encoding));    // 完整输出编码名称
+        abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);    // 恢复文件信息区统一前景色
     }    // 结束编码标签绘制
     if (showSize) {    // 显示当前缓冲区的真实文件大小
-        abAppend(ab, MOCHA_SURFACE_BG MOCHA_SUBTEXT, sizeof(MOCHA_SURFACE_BG MOCHA_SUBTEXT) - 1);    // 使用柔和的辅助文本颜色
         editorDrawLabel(ab, fileSize, (int)strlen(fileSize));    // 输出完整大小标签
     }    // 结束文件大小绘制
+    if (showNew) {    // 新建但尚未写入磁盘的文件
+        editorDrawLabel(ab, " [new] ", 7);    // 输出简洁的新文件标记
+    }    // 结束新文件状态绘制
+    if (showResources[0] || showResources[1]) abAppend(ab, MOCHA_RESOURCE_BG, sizeof(MOCHA_RESOURCE_BG) - 1);    // CPU 和 RAM 共享蓝青色资源区背景
+    for (int i = 0; i < 2; i++) {    // 在右侧集中绘制 CPU 与 RAM
+        if (!showResources[i]) continue;    // 窗口宽度不足时跳过该标签
+        const char *color = (G.resourceUsage[i] < 0 || G.resourceUsage[i] > 100) ? MOCHA_OVERLAY : G.resourceUsage[i] >= 90 ? MOCHA_RED : G.resourceUsage[i] >= 75 ? MOCHA_PEACH : resourceColors[i];    // 高负载使用暖色，未知使用灰色
+        abAppend(ab, color, strlen(color));    // 设置资源图标与百分比的前景颜色
+        editorDrawStatusIconLabel(ab, resourceIcons[i], resources[i]);    // 使用既有的 Nerd Fonts 标签绘制与列宽逻辑
+    }    // 结束资源标签绘制
+    if (showBattery || showPower) abAppend(ab, MOCHA_ENERGY_BG, sizeof(MOCHA_ENERGY_BG) - 1);    // 电池与功耗共享深绿色电源区背景
     if (showBattery) {    // 有足够空间时显示电池状态
-        abAppend(ab, MOCHA_SURFACE_BG MOCHA_GREEN, sizeof(MOCHA_SURFACE_BG MOCHA_GREEN) - 1);    // 使用绿色文字显示剩余电量
+        abAppend(ab, MOCHA_GREEN, sizeof(MOCHA_GREEN) - 1);    // 使用绿色文字显示剩余电量
         abAppend(ab, " ", 1);    // 在电池图标左边保留一列空格
         abAppend(ab, batteryIcon, strlen(batteryIcon));    // 完整输出私用区图标字节，避免旧版 wcwidth 将图标替换为问号
         editorDrawLabel(ab, battery, (int)strlen(battery));    // 输出图标右侧空格、电量百分比及末尾空格
     }    // 结束电量标签绘制
     if (showPower) {    // 在电量和时间之间显示电池端功率
-        if (strcmp(E.powerText, "--") == 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_OVERLAY, sizeof(MOCHA_MANTLE_BG MOCHA_OVERLAY) - 1);    // 功率不可用时显示灰色占位符
-        else if (E.powerDirection > 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_GREEN, sizeof(MOCHA_MANTLE_BG MOCHA_GREEN) - 1);    // 充电功率使用 Mocha 绿色
-        else if (E.powerDirection < 0) abAppend(ab, MOCHA_MANTLE_BG MOCHA_RED, sizeof(MOCHA_MANTLE_BG MOCHA_RED) - 1);    // 放电功率使用 Mocha 红色
-        else abAppend(ab, MOCHA_MANTLE_BG MOCHA_OVERLAY, sizeof(MOCHA_MANTLE_BG MOCHA_OVERLAY) - 1);    // 零功率或方向未知时使用中性灰色
+        if (strcmp(G.powerText, "--") == 0) abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);    // 功率不可用时显示灰色占位符
+        else if (G.powerDirection > 0) abAppend(ab, MOCHA_GREEN, sizeof(MOCHA_GREEN) - 1);    // 充电功率使用 Mocha 绿色
+        else if (G.powerDirection < 0) abAppend(ab, MOCHA_RED, sizeof(MOCHA_RED) - 1);    // 放电功率使用 Mocha 红色
+        else abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);    // 零功率或方向未知时使用中性灰色
         editorDrawStatusIconLabel(ab, "\uF0E7", power);    // 使用 Nerd Fonts 闪电图标及原有充放电颜色
     }    // 结束功率标签绘制
     if (showClock) {    // 有足够空间时在最右边显示时钟
         abAppend(ab, MOCHA_MAUVE_BG MOCHA_DARK, sizeof(MOCHA_MAUVE_BG MOCHA_DARK) - 1);    // 使用紫色背景突出本地时间
-        editorDrawStatusIconLabel(ab, editorClockIcon(E.clockText), clock);    // 根据本地小时显示动态表盘及实时的时分秒
+        editorDrawStatusIconLabel(ab, editorClockIcon(G.clockText), clock);    // 根据本地小时显示动态表盘及实时的时分秒
     }    // 结束时钟标签绘制
     abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);    // 恢复编辑区颜色，避免污染下一次滚动
 }    // 结束状态栏绘制
 
 // 计算命令栏中需要隐藏的开头字符数，保证末尾的输入光标始终可见
-static int editorCommandOffset(void) {    // 命令暂时只接受 ASCII，因此字节数等于显示列数
-    int available = E.screencols > 2 ? E.screencols - 2 : 0;    // 为冒号和竖线光标各预留一列
-    return E.commandLen > available ? E.commandLen - available : 0;    // 窄窗口中只显示命令的末尾部分
-}    // 结束命令显示偏移计算
+static int editorTabNeedsDraw(void) {    // 修改标记变化时才重绘标签栏
+    return tabDirty || E.dirty != tabLastDirty;    // 其余系统采样不触发标签重绘
+}
 
-// 计算窄窗口内搜索词可见后缀及其终端列宽
+// 标签统一使用终端显示列宽度，避免 UTF-8 字节长度导致中文标签错位
+#define TAB_WIDTH 15    // 常规窗口每个标签固定十五列（含图标、名称、标记与关闭按钮）
+
+static const char *editorTabName(const editorConfig *b) {    // 返回不含目录的文件名
+    const char *name = strrchr(b->filename, '/');    // 查找最后一个路径分隔符
+    return name ? name + 1 : b->filename;    // 返回基本名称
+}
+
+static int editorTabIconWidth(int width) {    // 返回图标与分隔空格的显示宽度
+#if NERD_FILE_ICONS
+    if (width >= NERD_FILE_ICON_WIDTH + 7) return NERD_FILE_ICON_WIDTH + 1;    // 为名称和关闭按钮保留空间
+#endif
+    (void)width;    // 禁用图标时避免未使用参数警告
+    return 0;    // 不显示图标时不占用列宽
+}
+
+static int editorTabNameWidth(const char *name, int limit) {    // 计算文件名显示宽度，超过上限即可停止
+    int len = (int)strlen(name), rx = 0;    // 记录字节长度和显示列数
+    for (int i = 0; i < len && rx <= limit;) {    // 逐个读取完整的 UTF-8 显示单元
+        int width, cp;    // 保存字符宽度和码点
+        i += utf8Unit(name + i, len - i, rx, &width, &cp);    // 使用与标签绘制相同的宽度规则
+        rx += width;    // 累计显示列数
+    }
+    return rx;    // 返回显示宽度或超过上限的值
+}
+
+static int editorTabWidth(size_t index) {    // 计算固定标签宽度，极窄窗口允许整体缩短
+    (void)index;    // 所有文件共享相同宽度，与文件名无关
+    int available = G.screencols - 2;    // 为左右滚动箭头预留两列
+    if (available < 5) return 0;    // 极窄窗口不绘制标签
+    return available < TAB_WIDTH ? available : TAB_WIDTH;    // 正常窗口固定十五列
+}    // 结束标签宽度计算
+
+static size_t editorTabFitEnd(size_t first) {    // 返回从指定起点可完整显示的末尾索引（不含）
+    int remaining = G.screencols - 2;    // 可用标签区域宽度
+    size_t end = first;    // 从指定起点开始布局
+    while (end < bufferCount) {    // 只遍历能够显示的标签
+        int width = editorTabWidth(end);    // 获取当前标签实际宽度
+        if (!width || width > remaining) break;    // 下一标签放不下时停止
+        remaining -= width;    // 扣除已占用列数
+        end++;    // 继续下一标签
+    }
+    return end;    // 返回可见标签范围
+}
+
+static void editorEnsureTabVisible(void) {    // 切换缓冲区时保证活动标签可见
+    if (!bufferCount) { tabFirst = 0; return; }    // 空工作区没有活动标签
+    if (tabFirst >= bufferCount) tabFirst = bufferCount - 1;    // 修正关闭标签后的视口
+    if (activeIndex < tabFirst) tabFirst = activeIndex;    // 活动标签在左侧时直接调整视口
+    if (G.screencols < 7) { tabFirst = activeIndex; return; }    // 极窄窗口暂时只记录活动标签
+    if (activeIndex >= editorTabFitEnd(tabFirst)) {    // 活动标签不在当前可见区域
+        tabFirst = activeIndex;    // 从活动标签向左填充可用空间
+        int remaining = G.screencols - 2 - editorTabWidth(tabFirst);    // 扣除活动标签宽度
+        while (tabFirst && editorTabWidth(tabFirst - 1) <= remaining) {    // 尽可能显示前面的完整标签
+            remaining -= editorTabWidth(--tabFirst);    // 向左扩展视口
+        }
+    }
+    if (editorTabFitEnd(tabFirst) == bufferCount) {    // 右侧已到达末尾时减少多余空白
+        int remaining = G.screencols - 2;    // 重新计算剩余显示空间
+        for (size_t i = tabFirst; i < bufferCount; i++) remaining -= editorTabWidth(i);    // 扣除可见标签宽度
+        while (tabFirst && editorTabWidth(tabFirst - 1) <= remaining) {    // 向左补充完整标签
+            remaining -= editorTabWidth(--tabFirst);    // 更新视口起点
+        }
+    }
+}
+
+static void editorDrawTabline(abuf *ab) {    // 绘制固定单行标签栏与独立关闭按钮
+    editorPosition(ab, 1, 1);    // 标签始终位于物理第一行
+    abAppend(ab, MOCHA_EDITOR_STYLE MOCHA_MANTLE_BG "\x1b[K", sizeof(MOCHA_EDITOR_STYLE MOCHA_MANTLE_BG "\x1b[K") - 1);    // 清除旧标签
+    if (tabFirst >= bufferCount) tabFirst = bufferCount ? bufferCount - 1 : 0;    // 防止关闭标签后越界
+    tabDrawFirst = tabFirst; tabDrawCount = 0;    // 更新鼠标命中范围
+    tabRightColumn = 2;    // 第一个标签起始列，同时用于累计右箭头坐标
+    size_t end = editorTabFitEnd(tabFirst);    // 计算实际可见标签范围
+    if (!bufferCount) {    // 空工作区将无文件提示放在顶部而不是底部状态栏
+        abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);    // 使用弱化颜色
+        editorDrawLabel(ab, " [No file] ", G.screencols);    // 按可用列宽显示空工作区
+    } else if (end > tabFirst) {    // 窄到无法容纳关闭按钮时只保留背景
+        abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);    // 滚动箭头采用弱化颜色
+        abAppend(ab, tabFirst ? "<" : " ", 1);    // 左侧滚动箭头
+        for (size_t i = tabFirst; i < end; i++) {    // 只绘制能够完整显示的标签
+            int tabWidth = editorTabWidth(i);    // 使用统一的标签显示宽度
+            editorConfig *b = buffers[i];    // 读取缓冲区元数据，不切换活动指针
+            int active = i == activeIndex;    // 判断活动标签
+            const char *bg = active ? MOCHA_SURFACE_BG : MOCHA_MANTLE_BG;    // 活动标签采用更亮背景
+            abAppend(ab, bg, strlen(bg));    // 设置标签背景
+            abAppend(ab, " ", 1);    // 仅保留同背景的自然左边距，不绘制彩色标记
+            int used = 1;    // 已使用的标签列宽
+            const char *name = editorTabName(b);    // 不显示过长目录路径
+#if NERD_FILE_ICONS
+            if (editorTabIconWidth(tabWidth)) {    // 空间足够才绘制文件图标
+                if (!b->fileIcon) b->fileIcon = editorFileIcon(name);    // 缓存文件类型图标
+                abAppend(ab, b->fileIcon->color, strlen(b->fileIcon->color));    // 应用语言图标颜色
+                abAppend(ab, b->fileIcon->glyph, strlen(b->fileIcon->glyph));    // 绘制Nerd图标
+                abAppend(ab, " ", 1);    // 文件名分隔空格
+                used += NERD_FILE_ICON_WIDTH + 1;    // 统计图标显示列数
+            }
+#endif
+            abAppend(ab, active ? MOCHA_TEXT : MOCHA_SUBTEXT, strlen(active ? MOCHA_TEXT : MOCHA_SUBTEXT));    // 文件名颜色
+            int nameLimit = tabWidth - used - 4;    // 为修改标记及关闭符号预留空间
+            if (editorTabNameWidth(name, nameLimit) > nameLimit && nameLimit >= 2) {    // 长名称显示单列省略符号
+                used += editorDrawLabel(ab, name, nameLimit - 1);    // 保留完整的 UTF-8 字符
+                const char *ellipsis = utf8Width(0x2026) == 1 ? "\u2026" : "~";    // 在宽度不兼容的终端回退为单列字符
+                abAppend(ab, ellipsis, strlen(ellipsis)); used++;    // 输出省略符号并累计宽度
+            } else used += editorDrawLabel(ab, name, nameLimit);    // 正常显示短文件名
+            editorDrawSpaces(ab, tabWidth - used - 4);    // 补足固定宽度，使关闭按钮整齐对齐
+            abAppend(ab, MOCHA_PEACH, sizeof(MOCHA_PEACH) - 1);    // 未保存标记使用桃色
+            const char *modified = b->dirty ? (utf8Width(0x25cf) == 1 ? "\u25CF" : "*") : " ";    // 使用单列圆点标记未保存状态
+            abAppend(ab, modified, strlen(modified));    // 修改标记独立于关闭按钮
+            abAppend(ab, MOCHA_OVERLAY, sizeof(MOCHA_OVERLAY) - 1);    // 关闭按钮采用弱化颜色
+            const char *closeLabel = utf8Width(0xd7) == 1 ? " \u00D7 " : " x ";    // 单列关闭符号及两侧空格
+            abAppend(ab, closeLabel, strlen(closeLabel));    // 鼠标可点击的关闭按钮
+            tabDrawCount++; tabRightColumn += tabWidth;    // 记录标签数量和右箭头实际坐标
+        }
+        abAppend(ab, MOCHA_MANTLE_BG MOCHA_OVERLAY, sizeof(MOCHA_MANTLE_BG MOCHA_OVERLAY) - 1);    // 恢复标签栏颜色
+        abAppend(ab, tabFirst + tabDrawCount < bufferCount ? ">" : " ", 1);    // 右侧滚动箭头
+    }
+    abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);    // 恢复正文绘制样式
+    tabDirty = 0; tabLastDirty = E.dirty;    // 保存本次绘制状态
+}
+
+static int editorCommandOffset(int *columns) {    // 计算命令栏末尾可见UTF-8文本
+    int limit = G.screencols > 2 ? G.screencols - 2 : 0;    // 预留冒号和光标位置
+    int width = 0, offset = 0;    // 总列宽及起始字节
+    for (int i = 0; i < E.commandLen;) {    // 遍历完整字符
+        int w, cp;    // 当前字符宽度和码点
+        i += utf8Unit(E.command + i, E.commandLen - i, width, &w, &cp);    // 解析一个显示单元
+        width += w;    // 累计显示列数
+    }
+    while (width > limit && offset < E.commandLen) {    // 从左侧裁剪不可见部分
+        int w, cp;    // 被裁剪字符的宽度和码点
+        offset += utf8Unit(E.command + offset, E.commandLen - offset, 0, &w, &cp);    // 保持UTF-8边界
+        width -= w;    // 更新剩余宽度
+    }
+    *columns = width;    // 返回真实终端列数
+    return offset;    // 返回字符串起始字节
+}
+
 static int editorSearchOffset(int *columns) {    // 返回 UTF-8 编辑单元边界上的字节偏移
     const char *query = E.hexView ? E.hexSearch : E.search;    // 按当前视图选择独立查询
     int len = E.hexView ? E.hexSearchLen : E.searchLen;    // 获取对应查询的字节长度
     int prefix = E.hexView && query[0] == '/' ? 2 : 1;    // HEX 文本搜索保留双斜杠提示
-    int limit = E.screencols > prefix + 1 ? E.screencols - prefix - 1 : 0;    // 为搜索前缀及光标预留空间
+    int limit = G.screencols > prefix + 1 ? G.screencols - prefix - 1 : 0;    // 为搜索前缀及光标预留空间
     int width = 0, offset = prefix - 1;    // 从实际查询内容起点开始计算可见后缀
     for (int i = offset; i < len;) {    // 先统计搜索词完整显示宽度
         int w, cp;    // 保存当前字符宽度与码点
@@ -2353,17 +2648,18 @@ static void editorDrawMessageBar(struct abuf *ab) {    // 绘制使用 Mantle �
     abAppend(ab, "\x1b[K", 3);    // 用消息栏背景色清除整行旧消息
     if (E.mode == MODE_SEARCH) {    // 搜索模式在底部显示斜杠及查询词
         abAppend(ab, MOCHA_YELLOW "/", sizeof(MOCHA_YELLOW "/") - 1);    // 黄色搜索起始斜杠
-        if (E.hexView && E.hexSearch[0] == '/' && E.screencols >= 2) abAppend(ab, "/", 1);    // 文本搜索显示第二个斜杠
+        if (E.hexView && E.hexSearch[0] == '/' && G.screencols >= 2) abAppend(ab, "/", 1);    // 文本搜索显示第二个斜杠
         abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);    // 恢复普通查询文字颜色
         int columns;    // 保存可见查询的显示列数
         int offset = editorSearchOffset(&columns);    // 按完整 UTF-8 单元计算可见后缀
         editorDrawLabel(ab, (E.hexView ? E.hexSearch : E.search) + offset, columns);    // 安全绘制查询内容
     } else if (E.mode == MODE_COMMAND) {    // 命令模式优先显示输入内容，不受消息过期时间影响
         abAppend(ab, MOCHA_MAUVE ":" MOCHA_TEXT, sizeof(MOCHA_MAUVE ":" MOCHA_TEXT) - 1);    // 用紫色显示冒号，再恢复普通文字色
-        int offset = editorCommandOffset();    // 计算窄窗口下应当从哪个字符开始显示
-        abAppend(ab, E.command + offset, (size_t)(E.commandLen - offset));    // 输出可见的命令内容，不写入正文
+        int columns;    // 命令可见列数
+        int offset = editorCommandOffset(&columns);    // 计算窄窗口下应当从哪个字符开始显示
+        editorDrawLabel(ab, E.command + offset, columns);    // 输出可见的命令内容，不写入正文
     } else if (time(NULL) - E.statusmsg_time < 5) {    // 非命令模式只显示尚未过期的消息
-        editorDrawLabel(ab, E.statusmsg, E.screencols);    // 按实际显示列安全输出中英文消息
+        editorDrawLabel(ab, E.statusmsg, G.screencols);    // 按实际显示列安全输出中英文消息
     }    // 结束消息内容绘制
     abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);    // 无论消息是否过期都恢复编辑区颜色
 }    // 结束消息栏绘制函数
@@ -2390,7 +2686,7 @@ static void editorHexMatchStyles(size_t base, int cols, unsigned char styles[16]
 }    // 结束匹配颜色计算
 
 static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {    // 绘制固定列标题并高亮当前字节所在列
-    editorPosition(ab, 1, 1);    // 标题始终位于终端第一行
+    editorPosition(ab, 2, 1);    // HEX标题固定在标签栏下方
     abAppend(ab, MOCHA_EDITOR_STYLE MOCHA_SURFACE_BG "\x1b[K", sizeof(MOCHA_EDITOR_STYLE MOCHA_SURFACE_BG "\x1b[K") - 1);    // 清除旧标题并设置整行背景
     if (prefix) {    // 地址列可见时标题与地址严格对齐
         char label[32];    // 容纳地址标题及填充空格
@@ -2399,7 +2695,7 @@ static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {    
         abAppend(ab, label, (size_t)prefix);    // 输出固定宽度的地址标题
     }    // 结束地址标题绘制
     for (int j = 0; j < cols; j++) {    // 按实际显示的字节列数绘制标题
-        int remain = E.screencols - prefix - 3 * j;    // 复用数据区的可用列宽计算
+        int remain = G.screencols - prefix - 3 * j;    // 复用数据区的可用列宽计算
         if (remain <= 0) break;    // 防止窄窗口越界
         char label[4];    // 保存两位十六进制列号
         snprintf(label, sizeof(label), "%02X", (unsigned)j);    // 生成 00 至 0F 的列编号
@@ -2410,7 +2706,7 @@ static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {    
         if (remain >= 3) abAppend(ab, " ", 1);    // 与下方字节保持相同间距
     }    // 结束列编号绘制
     if (ascii) {    // 仅在 ASCII 预览可见时绘制对应标题
-        abAppend(ab, MOCHA_OVERLAY "|", sizeof(MOCHA_OVERLAY "|") - 1);    // 与 ASCII 区域的左分隔符对齐
+        abAppend(ab, " ", 1);    // 标题栏隐藏分隔符，保留一列空格与 ASCII 数据区对齐
         abAppend(ab, MOCHA_GREEN, sizeof(MOCHA_GREEN) - 1);    // ASCII 标题使用绿色
         const char *label = cols >= 5 ? "ASCII" : cols >= 3 ? "ASC" : "A";    // 窄 ASCII 区自动缩短标题
         abAppend(ab, label, strlen(label));    // 输出不会超过 ASCII 数据宽度的标题
@@ -2419,11 +2715,11 @@ static void editorDrawHexHeader(abuf *ab, int cols, int prefix, int ascii) {    
 
 static void editorDrawHexRows(abuf *ab) {    // 绘制偏移地址、十六进制字节及 ASCII 预览
     int cols = editorHexColumns(), prefix = editorHexPrefix();    // 获取当前窗口布局
-    int ascii = E.screencols >= prefix + 4 * cols + 2;    // 空间充足时才绘制 ASCII 区域
+    int ascii = G.screencols >= prefix + 4 * cols + 2;    // 空间充足时才绘制 ASCII 区域
     size_t last = E.hexLen / (size_t)cols;    // EOF 插入位置也占用一格
     editorDrawHexHeader(ab, cols, prefix, ascii);    // 第一行固定显示列标题
     for (int y = 0; y < editorHexHeight(); y++) {    // 绘制标题下方的可见数据行
-        editorPosition(ab, y + 2, 1);    // 定位到当前屏幕行
+        editorPosition(ab, y + 3, 1);    // 跳过标签栏和HEX标题栏
         abAppend(ab, MOCHA_EDITOR_STYLE "\x1b[K", sizeof(MOCHA_EDITOR_STYLE "\x1b[K") - 1);    // 清除旧行并恢复主题
         if ((size_t)y > last - E.hexTop) continue;    // 文件末尾以后的行保持空白
         size_t base = (E.hexTop + (size_t)y) * (size_t)cols;    // 计算当前行的起始字节地址
@@ -2439,12 +2735,16 @@ static void editorDrawHexRows(abuf *ab) {    // 绘制偏移地址、十六进�
             abAppend(ab, addr, strlen(addr));    // 输出完整地址
         }    // 结束地址绘制
         for (int j = 0; j < cols; j++) {    // 按字节绘制 HEX 数据区
-            int remain = E.screencols - prefix - 3 * j;    // 计算可用屏幕列
+            int remain = G.screencols - prefix - 3 * j;    // 计算可用屏幕列
             if (remain <= 0) break;    // 不越过窗口右边界
             int real = (size_t)j < E.hexLen - base;    // 判断当前位置是否有真实字节
             int selected = E.hexPos >= base && (size_t)j == E.hexPos - base;    // 判断当前字节或 EOF 是否被选中
             char value[4] = "  ";    // 缺失字节默认留空
-            if (real) snprintf(value, sizeof(value), "%02X", (unsigned)E.hexData[base + (size_t)j]);    // 显示两位十六进制字节
+            if (real) {    // 使用固定查表代替每字节格式化调用
+                unsigned char c = E.hexData[base + (size_t)j];    // 读取字节
+                value[0] = "0123456789ABCDEF"[c >> 4];    // 高四位
+                value[1] = "0123456789ABCDEF"[c & 15];    // 低四位
+            }    // 完成字节格式化
             else if ((size_t)j == E.hexLen - base) memcpy(value, "--", 2);    // 明确显示 EOF 追加位置
             if (selected && E.hexNibble >= 0) { value[0] = "0123456789ABCDEF"[E.hexNibble]; value[1] = real ? value[1] : '_'; }    // 预览未提交的高四位
             const char *style = selected || styles[j] == 2 ? MOCHA_CURRENT_MATCH_BG MOCHA_DARK : styles[j] == 1 ? MOCHA_SEARCH_BG MOCHA_DARK : MOCHA_TEXT;    // 当前字节使用桃色选中背景
@@ -2472,29 +2772,33 @@ static void editorDrawHexRows(abuf *ab) {    // 绘制偏移地址、十六进�
 
 static void editorRefreshHex(abuf *ab) {    // HEX 视图独立刷新，避免触发文本语法解析
     static char clock[16], battery[16], power[24];    // 缓存上一次系统状态
+    static unsigned resourceRevision;    // 缓存上一帧显示的资源版本
     static int direction, messageVisible;    // 缓存功率方向和消息是否过期
     int visible = time(NULL) - E.statusmsg_time < 5;    // 判断提示消息是否仍有效
-    if (!screenChanged && !E.hexChanged && visible == messageVisible && direction == E.powerDirection && !strcmp(clock, E.clockText) && !strcmp(battery, E.batteryText) && !strcmp(power, E.powerText)) return;    // 空闲时跳过重复绘制
+    if (!screenChanged && !E.hexChanged && !editorTabNeedsDraw() && resourceRevision == G.resourceRevision && visible == messageVisible && direction == G.powerDirection && !strcmp(clock, G.clockText) && !strcmp(battery, G.batteryText) && !strcmp(power, G.powerText)) return;    // 空闲时跳过重复绘制
     editorHexScroll();    // 根据最新窗口尺寸修正可视范围
     abAppend(ab, "\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE, sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE) - 1);    // 开始同步绘制
     if (screenChanged) abAppend(ab, "\x1b[2J", 4);    // 切换视图或调整窗口时清屏
-    editorDrawHexRows(ab);    // 绘制十六进制数据区
-    editorPosition(ab, E.screenrows + 1, 1);    // 定位状态栏
-    editorDrawStatusBar(ab);    // 复用原有文件图标、功耗和时钟
-    editorPosition(ab, E.screenrows + 2, 1);    // 定位消息栏
+    if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(ab);    // 标签栏单独按需更新
+    if (screenChanged || E.hexChanged) editorDrawHexRows(ab);    // 仅数据或视图变化时重绘 HEX 区域
+    editorPosition(ab, G.screenrows + 2, 1);    // 定位状态栏
+    editorDrawStatusBar(ab);    // 绘制统一的编辑信息和系统状态
+    editorPosition(ab, G.screenrows + 3, 1);    // 定位消息栏
     editorDrawMessageBar(ab);    // 复用命令输入与提示消息
     if (E.mode == MODE_SEARCH) {    // HEX 搜索输入光标同样位于底部
         int columns;    // 保存查询可见列数
         editorSearchOffset(&columns);    // 按 UTF-8 边界计算可见查询宽度
         int col = 2 + columns + (E.hexSearch[0] == '/');    // 加上单斜杠或双斜杠及起始列
-        editorPosition(ab, E.screenrows + 2, col > E.screencols ? E.screencols : col);    // 限制底部光标位置
+        editorPosition(ab, G.screenrows + 3, col > G.screencols ? G.screencols : col);    // 限制底部光标位置
     } else if (E.mode == MODE_COMMAND) {    // 命令模式光标位于底部
-        int col = 2 + E.commandLen - editorCommandOffset();    // 计算命令输入位置
-        editorPosition(ab, E.screenrows + 2, col > E.screencols ? E.screencols : col);    // 限制光标位置
+        int columns;    // 命令显示列数
+        editorCommandOffset(&columns);    // 获取UTF-8列宽
+        int col = 2 + columns;    // 计算命令光标列    // 计算命令输入位置
+        editorPosition(ab, G.screenrows + 3, col > G.screencols ? G.screencols : col);    // 限制光标位置
     } else {    // HEX 导航或编辑模式
         size_t cols = (size_t)editorHexColumns();    // 获取当前每行字节数
         int col = editorHexPrefix() + (int)(E.hexPos % cols) * 3 + 1 + (E.hexNibble >= 0);    // 定位到当前十六进制数字
-        editorPosition(ab, (int)(E.hexPos / cols - E.hexTop) + 2, col > E.screencols ? E.screencols : col);    // 保证光标始终可见
+        editorPosition(ab, (int)(E.hexPos / cols - E.hexTop) + 3, col > G.screencols ? G.screencols : col);    // 保证光标始终可见
     }    // 结束光标定位
     if (E.hexEditing || E.mode == MODE_COMMAND || E.mode == MODE_SEARCH) {    // 编辑及底部输入需要真实光标
         abAppend(ab, "\x1b[6 q\x1b[?25h", sizeof("\x1b[6 q\x1b[?25h") - 1);    // 使用竖线光标，避免覆盖十六进制数字背景
@@ -2502,10 +2806,11 @@ static void editorRefreshHex(abuf *ab) {    // HEX 视图独立刷新，避免�
     abAppend(ab, "\x1b[?2026l", sizeof("\x1b[?2026l") - 1);    // 提交同步绘制画面
     writeAll(ab->b, ab->len);    // 将完整画面发送到终端
     screenChanged = E.hexChanged = 0;    // 清除本帧更新标记
-    snprintf(clock, sizeof(clock), "%s", E.clockText);    // 缓存时钟
-    snprintf(battery, sizeof(battery), "%s", E.batteryText);    // 缓存电量
-    snprintf(power, sizeof(power), "%s", E.powerText);    // 缓存功率
-    direction = E.powerDirection; messageVisible = visible;    // 缓存功率方向和消息状态
+    snprintf(clock, sizeof(clock), "%s", G.clockText);    // 缓存时钟
+    snprintf(battery, sizeof(battery), "%s", G.batteryText);    // 缓存电量
+    snprintf(power, sizeof(power), "%s", G.powerText);    // 缓存功率
+    resourceRevision = G.resourceRevision;    // 缓存 HEX 状态栏已显示的资源版本
+    direction = G.powerDirection; messageVisible = visible;    // 缓存功率方向和消息状态
 }    // 结束 HEX 刷新
 
 static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上限调用
@@ -2514,22 +2819,24 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     static int oldCy = -1, oldRx = -1, oldRows = -1;    // 保存上一帧的光标位置及文件总行数
     static int oldDirty = -1, oldNew = -1, oldSyntax = -1;    // 保存上一帧状态栏所依赖的状态
     static int oldMode = -1;    // 缓存上一帧编辑模式，即使光标位置未变也能触发模式刷新
-    static char oldClock[sizeof(E.clockText)] = "";    // 保存上一帧已经显示的时间
-    static char oldBattery[sizeof(E.batteryText)] = "";    // 保存上一帧已经显示的电量
-    static char oldPower[sizeof(E.powerText)] = "";    // 保存上一帧已经显示的功率
+    static char oldClock[sizeof(G.clockText)] = "";    // 保存上一帧已经显示的时间
+    static char oldBattery[sizeof(G.batteryText)] = "";    // 保存上一帧已经显示的电量
+    static char oldPower[sizeof(G.powerText)] = "";    // 保存上一帧已经显示的功率
+    static unsigned oldResourceRevision;    // 缓存文本状态栏已显示的资源版本
     static int oldPowerDirection = 0;    // 缓存上一帧功率方向，即使绝对值相同也能刷新颜色和图标
     static const char *oldEncoding = "";    // 保存上一帧的编码标签（静态字符串）
-    static char oldMessage[sizeof(E.search)] = "";    // 保存上一帧实际可见的消息
-    editorUpdateSystemStatus();    // 即使窗口过小或暂时不可见，也按固定期限更新电池与时钟
+    static char oldMessage[sizeof(E.command)] = "";    // 保存上一帧实际可见的消息
+    editorUpdateSystemStatus();    // 即使窗口过小或暂时不可见，也按固定期限更新系统资源、电池与时钟
     editorUpdateWindowSize();    // 即使空闲也检查终端是否发生缩放
-    if (E.terminalrows == 0 || E.screencols == 0) return;    // 窗口暂时不可见时不输出
+    if (G.terminalrows == 0 || G.screencols == 0) return;    // 窗口暂时不可见时不输出
     ab.len = 0;    // 清空本帧使用长度但保留已经分配的内存
-    if (E.screenrows == 0 || (E.hexView && editorHexHeight() == 0)) {    // 窗口太小，无法同时显示数据、标题及底栏
+    if (G.screenrows == 0 || (E.hexView && editorHexHeight() == 0)) {    // 窗口太小，无法同时显示数据、标题及底栏
         if (!screenChanged) return;    // 同样大小的小窗口不重复绘制提示
         abAppend(&ab, "\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE "\x1b[2J", sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE "\x1b[2J") - 1);    // 开始同步输出，隐藏光标并清除旧布局
+        tabDrawCount = 0; tabDirty = 1;    // 禁止点击旧标签
         const char msg[] = "Window too small";    // 准备窗口过小的 ASCII 提示
         size_t len = sizeof(msg) - 1;    // 计算提示字节数
-        if (len > (size_t)E.screencols) len = (size_t)E.screencols;    // 防止文本超过窗口宽度
+        if (len > (size_t)G.screencols) len = (size_t)G.screencols;    // 防止文本超过窗口宽度
         editorPosition(&ab, 1, 1);    // 定位到窗口第一行第一列
         abAppend(&ab, msg, len);    // 绘制窗口过小提示
         abAppend(&ab, "\x1b[?2026l", 8);    // 提交同步输出并暂时保持光标隐藏
@@ -2547,26 +2854,27 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     if (textChanged && E.mode != MODE_SEARCH) E.matchY = E.matchX = -1;    // 编辑后旧匹配坐标不再可靠，普通匹配仍按新文本绘制
     int full = screenChanged || textChanged || E.searchChanged || oldColoff != E.coloff || oldRowoff < 0;    // 尺寸、文本或横向偏移变化时完整绘制文本区
     int delta = full ? 0 : E.rowoff - oldRowoff;    // 计算能够通过终端滚动指令复用的行数
-    if (delta >= E.screenrows || delta <= -E.screenrows) full = 1;    // 新旧视图没有重叠时直接完整重绘
+    if (delta >= G.screenrows || delta <= -G.screenrows) full = 1;    // 新旧视图没有重叠时直接完整重绘
     int syntax = E.parser != NULL && !E.syntaxLimited;    // 计算当前状态栏的 Tree-sitter 显示状态
     int modeChanged = oldMode != (int)E.mode;    // 判断普通、插入或命令模式是否发生切换
-    int statusChanged = screenChanged || previousBytes != E.textBytes || modeChanged || oldCy != E.cy || oldRx != E.rx || oldRows != E.numrows || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
-        strcmp(oldClock, E.clockText) != 0 || strcmp(oldBattery, E.batteryText) != 0 || strcmp(oldPower, E.powerText) != 0 || oldPowerDirection != E.powerDirection || strcmp(oldEncoding, encoding) != 0;    // 时间、电量、功率或编码变化时更新状态栏
+    int statusChanged = screenChanged || oldResourceRevision != G.resourceRevision || previousBytes != E.textBytes || modeChanged || oldCy != E.cy || oldRx != E.rx || oldRows != E.numrows || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
+        strcmp(oldClock, G.clockText) != 0 || strcmp(oldBattery, G.batteryText) != 0 || strcmp(oldPower, G.powerText) != 0 || oldPowerDirection != G.powerDirection || strcmp(oldEncoding, encoding) != 0;    // 时间、电量、功率或编码变化时更新状态栏
     const char *message = E.mode == MODE_SEARCH ? E.search : E.mode == MODE_COMMAND ? E.command : (time(NULL) - E.statusmsg_time < 5 ? E.statusmsg : "");    // 缓存当前命令内容或可见的普通消息
     int messageChanged = screenChanged || modeChanged || strcmp(oldMessage, message) != 0;    // 模式切换、命令输入或消息变化时刷新底栏
-    int cursorVisible = E.mode == MODE_SEARCH || E.mode == MODE_COMMAND || (E.cy >= E.rowoff && E.cy - E.rowoff < E.screenrows && E.rx >= E.coloff && E.rx - E.coloff < E.screencols);    // 判断编辑光标是否在可视区
+    int cursorVisible = E.mode == MODE_SEARCH || E.mode == MODE_COMMAND || (E.cy >= E.rowoff && E.cy - E.rowoff < G.screenrows && E.rx >= E.coloff && E.rx - E.coloff < G.screencols);    // 判断编辑光标是否在可视区
     int cursorChanged = oldCy != E.cy || oldRx != E.rx || oldRowoff != E.rowoff || oldColoff != E.coloff;    // 判断终端光标的位置是否变化
-    if (!full && !delta && !statusChanged && !messageChanged && !cursorChanged) return;    // 画面未变化时完全跳过终端写入
+    if (!full && !delta && !statusChanged && !messageChanged && !cursorChanged && !editorTabNeedsDraw()) return;    // 画面未变化时完全跳过终端写入
     abAppend(&ab, "\x1b[?2026h", 8);    // 开始同步屏幕更新，支持该协议的终端会合并显示
     abAppend(&ab, "\x1b[?25l", 6);    // 绘制前暂时隐藏光标
     abAppend(&ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);    // 每帧先恢复编辑区主题，使清屏及滚动产生正确背景
     if (screenChanged) abAppend(&ab, "\x1b[2J", 4);    // 尺寸改变时清除整个旧布局
-    if (full) editorDrawRows(&ab, 0, E.screenrows);    // 完整绘制文本区
+    if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(&ab);    // 独立更新标签栏
+    if (full) editorDrawRows(&ab, 0, G.screenrows);    // 完整绘制文本区
     else {    // 文本未改变时复用上一帧的画面
         if (delta) editorDrawScroll(&ab, delta);    // 先滚动已有行并补画新露出的行
         if (oldCy != E.cy) {    // 光标换行时更新原高亮行和新高亮行
             int first = delta < 0 ? -delta : 0;    // 滚动后保留的旧画面起始行
-            int end = delta > 0 ? E.screenrows - delta : E.screenrows;    // 保留的旧画面结束行（不包含）
+            int end = delta > 0 ? G.screenrows - delta : G.screenrows;    // 保留的旧画面结束行（不包含）
             int oldY = oldCy - E.rowoff;    // 原光标行在当前视图中的位置
             int newY = E.cy - E.rowoff;    // 新光标行在当前视图中的位置
             if (oldY >= first && oldY < end) editorDrawRows(&ab, oldY, oldY + 1);    // 清除旧行的高亮背景
@@ -2574,23 +2882,25 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
         }    // 结束光标行变化处理
     }    // 结束局部重绘
     if (statusChanged) {    // 只有状态栏内容改变时才更新
-        editorPosition(&ab, E.screenrows + 1, 1);    // 定位到倒数第二行
+        editorPosition(&ab, G.screenrows + 2, 1);    // 定位到倒数第二行
         editorDrawStatusBar(&ab);    // 输出最新状态信息
     }    // 结束状态栏绘制
     if (messageChanged) {    // 只有消息改变或消失时才更新
-        editorPosition(&ab, E.screenrows + 2, 1);    // 定位到最后一行
+        editorPosition(&ab, G.screenrows + 3, 1);    // 定位到最后一行
         editorDrawMessageBar(&ab);    // 绘制或清除消息
     }    // 结束消息栏绘制
     if (E.mode == MODE_SEARCH) {    // 搜索模式的竖线光标放在查询词末尾
         int columns;    // 保存查询可见列数
         editorSearchOffset(&columns);    // 计算当前窗口内的查询宽度
         int col = columns + 2;    // 加上斜杠和从一开始的光标列号
-        editorPosition(&ab, E.screenrows + 2, col > E.screencols ? E.screencols : col);    // 将光标限制在底部可见范围
+        editorPosition(&ab, G.screenrows + 3, col > G.screencols ? G.screencols : col);    // 将光标限制在底部可见范围
     } else if (E.mode == MODE_COMMAND) {    // 命令模式下将光标放在底部命令输入区域
-        int col = 2 + E.commandLen - editorCommandOffset();    // 冒号占一列，光标位于可见命令末尾
-        if (col > E.screencols) col = E.screencols;    // 极窄窗口中也不能让光标超出右边界
-        editorPosition(&ab, E.screenrows + 2, col);    // 将光标定位到最后一行
-    } else if (cursorVisible) editorPosition(&ab, E.cy - E.rowoff + 1, E.rx - E.coloff + 1);    // 不向屏幕外发送非法光标坐标    // 其他模式恢复正文光标位置
+        int columns;    // 命令显示列数
+        editorCommandOffset(&columns);    // 获取UTF-8列宽
+        int col = 2 + columns;    // 计算命令光标列    // 冒号占一列，光标位于可见命令末尾
+        if (col > G.screencols) col = G.screencols;    // 极窄窗口中也不能让光标超出右边界
+        editorPosition(&ab, G.screenrows + 3, col);    // 将光标定位到最后一行
+    } else if (cursorVisible) editorPosition(&ab, E.cy - E.rowoff + 2, E.rx - E.coloff + 1);    // 不向屏幕外发送非法光标坐标    // 其他模式恢复正文光标位置
     if (modeChanged || screenChanged) {    // 只在模式或窗口尺寸变化时重新设置光标形状
         const char *style = E.mode == MODE_NORMAL ? "\x1b[2 q" : "\x1b[6 q";    // 普通模式使用方块，插入及命令模式使用竖线
         abAppend(&ab, style, strlen(style));    // 将 DECSCUSR 光标形状指令加入同步刷新缓冲区
@@ -2609,10 +2919,11 @@ static void editorRefreshScreen(void) {    // 由主循环以约 60 FPS 的上�
     oldNew = E.newfile;    // 保存本帧新文件标记
     oldSyntax = syntax;    // 保存本帧语法高亮状态
     oldMode = (int)E.mode;    // 保存本帧模式，避免空闲时重复发送光标样式
-    snprintf(oldClock, sizeof(oldClock), "%s", E.clockText);    // 缓存本帧已经绘制的时间
-    snprintf(oldBattery, sizeof(oldBattery), "%s", E.batteryText);    // 缓存本帧已经绘制的电量
-    snprintf(oldPower, sizeof(oldPower), "%s", E.powerText);    // 缓存本帧已经绘制的功率
-    oldPowerDirection = E.powerDirection;    // 缓存已经绘制的功率方向
+    snprintf(oldClock, sizeof(oldClock), "%s", G.clockText);    // 缓存本帧已经绘制的时间
+    snprintf(oldBattery, sizeof(oldBattery), "%s", G.batteryText);    // 缓存本帧已经绘制的电量
+    snprintf(oldPower, sizeof(oldPower), "%s", G.powerText);    // 缓存本帧已经绘制的功率
+    oldResourceRevision = G.resourceRevision;    // 记录本帧已经显示的资源版本
+    oldPowerDirection = G.powerDirection;    // 缓存已经绘制的功率方向
     oldEncoding = encoding;    // 保存本帧编码标签，避免无变化时刷新状态栏
     snprintf(oldMessage, sizeof(oldMessage), "%s", message);    // 保存本帧可见消息，用于下次比较
 }    // 结束按需刷新函数
@@ -2623,7 +2934,8 @@ static void editorSetStatusMessage(const char *fmt, ...) {    // 定义可变参
     va_start(ap, fmt);                // 让 ap 指向 fmt 后面的第一个可变参数
     vsnprintf(E.statusmsg, sizeof(E.statusmsg), fmt, ap);    // 生成最终显示的字符串
     va_end(ap);                       // 清理va_list
-    E.statusmsg_time = time(NULL);    // 记录当前时间戳
+    E.statusmsg_time = time(NULL);    // 更新消息时间
+    if (E.hexView) E.hexChanged = 1;    // HEX模式确保新消息可见    // 记录当前时间戳
 }    // 结束当前函数
 
 // 输入 ----------------------------------------------------------------------
@@ -2663,23 +2975,23 @@ static void editorMoveCursor(int key) {    // 移动光标：左右按编辑单�
 // 获取编辑器可到达的最后一行
 // 根据屏幕坐标定位编辑光标
 static void editorMouseClick(void) {    // 鼠标左键点击文本区时定位到合法 UTF-8 编辑边界
-    if (E.mousey < 1 || E.mousey > E.screenrows || E.mousex < 1 || E.mousex > E.screencols) return;    // 忽略状态栏、消息栏和窗口外点击
+    if (G.mousey < 2 || G.mousey > G.screenrows + 1 || G.mousex < 1 || G.mousex > G.screencols) return;    // 忽略状态栏、消息栏和窗口外点击
     int last = editorLastRow();    // 取得可到达的最大文件行号
-    int y = E.mousey - 1;    // 将鼠标行坐标转换为从零开始的屏幕行号
+    int y = G.mousey - 2;    // 将鼠标行坐标转换为从零开始的屏幕行号
     E.cy = y > last - E.rowoff ? last : E.rowoff + y;    // 将屏幕行号映射到文件行号，禁止越过文件末尾
-    int x = E.mousex - 1;    // 将鼠标列坐标转换为从零开始的屏幕列号
+    int x = G.mousex - 1;    // 将鼠标列坐标转换为从零开始的屏幕列号
     int target = x > INT_MAX - E.coloff ? INT_MAX : E.coloff + x;    // 加上水平滚动偏移并防止整数溢出
     E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;    // 中文和 Tab 内部的点击映射到完整编辑单元起点
 }    // 结束当前函数
 
 // 鼠标滚轮控制文件视图，而不是终端历史记录
 static void editorMouseScroll(int key) {    // 每次滚轮报告向上或向下滚动一行
-    if (E.screenrows <= 0 || E.screencols <= 0) return;    // 过小或不可见窗口不处理滚轮
+    if (G.screenrows <= 0 || G.screencols <= 0) return;    // 过小或不可见窗口不处理滚轮
     int last = editorLastRow();    // 获取最大可达文件行号
-    int maxoff = last >= E.screenrows - 1 ? last - (E.screenrows - 1) : 0;    // 限制视图末端，避免继续滚动到大量空行
+    int maxoff = last >= G.screenrows - 1 ? last - (G.screenrows - 1) : 0;    // 限制视图末端，避免继续滚动到大量空行
     if (key == MOUSE_UP) E.rowoff = E.rowoff > MOUSE_SCROLL_LINES ? E.rowoff - MOUSE_SCROLL_LINES : 0;    // 向上移动视图
     else if (E.rowoff < maxoff) E.rowoff += maxoff - E.rowoff < MOUSE_SCROLL_LINES ? maxoff - E.rowoff : MOUSE_SCROLL_LINES;    // 向下移动视图
-    int bottom = E.rowoff + (last - E.rowoff < E.screenrows - 1 ? last - E.rowoff : E.screenrows - 1);    // 计算最后一条可见且可到达的文件行
+    int bottom = E.rowoff + (last - E.rowoff < G.screenrows - 1 ? last - E.rowoff : G.screenrows - 1);    // 计算最后一条可见且可到达的文件行
     int target = E.cy < E.rowoff ? E.rowoff : E.cy > bottom ? bottom : E.cy;    // 只有光标越出窗口时才将其限制到对应边缘
     if (target != E.cy) {    // 滚轮推动光标越界时才改变实际编辑位置
         int column = E.cy < E.numrows ? editorRowCxToRx(&E.row[E.cy], E.cx) : 0;    // 记录原光标的终端显示列，而非 UTF-8 字节偏移
@@ -2690,34 +3002,50 @@ static void editorMouseScroll(int key) {    // 每次滚轮报告向上或向下
 
 // 执行底部输入的命令
 // 普通退出必须保护尚未写入磁盘的修改
-static void editorQuit(int force) {    // force 为 1 时允许显式放弃修改
-    if (E.dirty && !force) {    // 检查是否有未保存内容
-        editorSetStatusMessage(" Unsaved changes: :write or :quit!");    // 告知保存或强制退出方式
-        return;    // 保持编辑器运行
-    }    // 结束修改状态检查
-    exit(EXIT_SUCCESS);    // 正常退出并执行终端恢复函数
-}    // 结束退出函数
+static void editorQuit(int force) {    // 安全退出整个编辑器
+    if (!force) {    // 检查全部缓冲区而非仅当前文件
+        for (size_t i = 0; i < bufferCount; i++) {    // 遍历已打开文件
+            if (buffers[i]->dirty) {    // 存在尚未保存的修改
+                const char *name = strrchr(buffers[i]->filename, '/');    // 获取文件基本名称
+                editorSetStatusMessage(" Unsaved changes: %s (:write or :quit!)", name ? name + 1 : buffers[i]->filename);    // 告知未保存文件
+                return;    // 阻止丢失数据
+            }
+        }
+    }
+    exit(EXIT_SUCCESS);    // 退出时统一清理全部缓冲区
+}
 
-static void editorResetCommand(void) {    // 清空命令输入及其补全状态
-    E.commandCompleteIndex = -1;    // 结束候选循环
-    E.commandLen = 0;    // 清除命令长度
-    E.command[0] = '\0';    // 恢复为空字符串
-}    // 结束命令重置函数
+static void editorResetCommand(void) {    // 清空命令及补全状态
+    E.commandCompleteIndex = -1;    // 停止候选循环
+    E.commandLen = 0;    // 清空长度
+    E.command[0] = '\0';    // 恢复空字符串
+}
 
-static void editorExecuteCommand(void) {    // 回车后识别命令并返回普通模式
-    E.mode = MODE_NORMAL;    // 命令执行完毕后恢复普通模式和方块光标
-    if (strcmp(E.command, "write") == 0) editorSave();    // 保存当前文件，复用原有安全保存函数
-    else if (strcmp(E.command, "quit") == 0) editorQuit(0);    // 普通退出保护未保存文本
-    else if (strcmp(E.command, "hex") == 0) editorEnterHex();    // 切换至原始字节视图
-    else if (strcmp(E.command, "text") == 0) editorLeaveHex();    // 合法 UTF-8 内容可返回文本
-    else if (strcmp(E.command, "quit!") == 0) editorQuit(1);    // 显式强制退出    // 正常退出并执行原有终端恢复回调
-    else if (E.commandLen != 0) editorSetStatusMessage(" Unknown command: %s", E.command);    // 非空且未知的命令在消息栏提示
-    editorResetCommand();    // 执行结束后清空命令及补全状态
-}    // 结束命令执行函数
+static void editorExecuteCommand(void) {    // 执行命令，切换前清理旧缓冲区的命令输入
+    char command[sizeof(E.command)];    // 命令副本，避免切换后引用错误缓冲区
+    memcpy(command, E.command, (size_t)E.commandLen + 1);    // 保存本次命令
+    E.mode = MODE_NORMAL;    // 返回导航状态
+    editorResetCommand();    // 重置旧缓冲区命令状态
+    if (strcmp(command, "write") == 0) editorSave();    // 保存当前文件
+    else if (strcmp(command, "quit") == 0) editorQuit(0);    // 安全退出程序
+    else if (strcmp(command, "hex") == 0) { if (E.filename) editorEnterHex(); else editorSetStatusMessage(" No file: :edit <file>"); }    // 进入十六进制视图
+    else if (strcmp(command, "text") == 0) { if (E.filename) editorLeaveHex(); else editorSetStatusMessage(" No file: :edit <file>"); }    // 返回文本视图
+    else if (strcmp(command, "quit!") == 0) editorQuit(1);    // 强制退出程序
+    else if (strcmp(command, "close") == 0) editorCloseBuffer(activeIndex, 0);    // 安全关闭当前缓冲区
+    else if (strcmp(command, "close!") == 0) editorCloseBuffer(activeIndex, 1);    // 放弃修改并关闭当前缓冲区
+    else if (strncmp(command, "edit ", 5) == 0) {    // 打开文件，路径允许包含空格
+        char *name = command + 5;    // 跳过命令前缀
+        while (*name == ' ') name++;    // 跳过命令分隔空格
+        size_t len = strlen(name);    // 路径长度
+        if (len >= 2 && ((name[0] == '"' && name[len - 1] == '"') || (name[0] == '\'' && name[len - 1] == '\''))) { name[len - 1] = '\0'; name++; }    // 可选成对引号，不执行shell
+        if (*name) editorEditBuffer(name);    // 创建或切换缓冲区
+        else editorSetStatusMessage(" Usage: :edit <file>");    // 缺少文件路径
+    } else if (strcmp(command, "edit") == 0) editorSetStatusMessage(" Usage: :edit <file>");    // 提示必需参数
+    else if (*command) editorSetStatusMessage(" Unknown command: %s", command);    // 未知命令
+}
 
-// 自动补全命令：非空前缀匹配完整命令，空前缀可以循环选择候选
 static void editorCompleteCommand(void) {    // 只操作命令缓冲区，不修改正文
-    static const char *const commands[] = {"write", "quit", "hex", "text"};    // 当前支持的全部命令名称
+    static const char *const commands[] = {"write", "quit", "hex", "text", "edit ", "close"};    // 当前支持的全部命令名称
     const int count = (int)(sizeof(commands) / sizeof(commands[0]));    // 计算可补全命令数量
     int match = -1;    // 保存匹配的命令索引，-1 表示没有匹配项
 
@@ -2740,6 +3068,16 @@ static void editorCompleteCommand(void) {    // 只操作命令缓冲区，不�
 }    // 结束命令补全函数
 
 // 处理命令模式下的键盘输入，不允许修改正文
+static void editorCommandAppend(int ch) {    // 输入UTF-8命令及文件路径
+    if (ch < 32 || ch == 127 || ch > 0x10ffff || (ch >= 0xd800 && ch <= 0xdfff)) return;    // 拒绝控制键及非法码点
+    char bytes[4];    // UTF-8编码缓存
+    int n = utf8Encode(ch, bytes);    // 编码完整字符
+    if (n <= 0 || (size_t)E.commandLen + (size_t)n >= sizeof(E.command)) return;    // 防止命令缓冲区溢出
+    E.commandCompleteIndex = -1;    // 结束补全循环
+    memcpy(E.command + E.commandLen, bytes, (size_t)n);    // 追加完整UTF-8字符
+    E.commandLen += n; E.command[E.commandLen] = '\0';    // 更新长度并终止字符串
+}
+
 static void editorProcessCommandKey(int ch) {    // 当前只支持 ASCII 命令 write 和 quit
     switch (ch) {    // 根据按键类型处理命令输入
         case '\x1b':    // ESC 取消当前命令
@@ -2752,17 +3090,16 @@ static void editorProcessCommandKey(int ch) {    // 当前只支持 ASCII 命令
             break;    // 结束回车处理
         case BACKSPACE:    // 处理终端 DEL 形式的退格键
             E.commandCompleteIndex = -1;    // 手动退格后重新按当前前缀补全
-            if (E.commandLen > 0) E.command[--E.commandLen] = '\0';    // 删除末尾一个命令字符，保留字符串终止符
+            if (E.commandLen > 0) {    // 按完整UTF-8字符退格
+                do { E.commandLen--; } while (E.commandLen > 0 && ((unsigned char)E.command[E.commandLen] & 0xc0u) == 0x80u);    // 跳过续字节
+                E.command[E.commandLen] = '\0';    // 截断完整字符
+            }    // 删除末尾一个命令字符，保留字符串终止符
             break;    // 结束退格处理
         case '\t':    // Tab 键用于命令自动补全
             editorCompleteCommand();    // 补全命令但不执行，等待用户按回车确认
             break;    // 保持命令模式
         default:    // 其他按键仅接受可打印 ASCII 字符
-            if (ch >= 32 && ch <= 126 && (size_t)E.commandLen < sizeof(E.command) - 1) {    // 检查字符范围及缓冲区剩余空间
-                E.commandCompleteIndex = -1;    // 手动输入后结束候选循环
-                E.command[E.commandLen++] = (char)ch;    // 将输入字符追加到命令缓冲区
-                E.command[E.commandLen] = '\0';    // 补上字符串终止符，便于后续比较
-            }    // 结束命令字符追加
+            editorCommandAppend(ch);    // 接收普通字符及Unicode路径
             break;    // 忽略鼠标事件、方向键和其他不支持的输入
     }    // 结束命令按键分派
 }    // 结束命令输入函数
@@ -2774,26 +3111,25 @@ static int editorIsTextKey(int ch) {    // 判断按键是否允许作为正文�
 
 // 按当前查询跳转到最近匹配，全文循环并区分向前、向后方向
 static int editorSearchJump(int y, int x, int direction, int inclusive) {    // 返回是否找到匹配
-    int firstY = -1, firstX = -1, lastY = -1, lastX = -1;    // 记录全文首尾匹配，用于循环搜索
-    int bestY = -1, bestX = -1;    // 保存相对于起点最近的目标
-    if (E.searchLen > 0) {    // 空查询不扫描全文
-        for (int i = 0; i < E.numrows; i++) {    // 按文件顺序扫描所有文本行
-            erow *row = &E.row[i];    // 获取原始行内容
-            for (int j = editorFindInRow(row, 0); j >= 0; j = editorFindInRow(row, j + E.searchLen)) {    // 枚举不重叠匹配
-                if (firstY < 0) { firstY = i; firstX = j; }    // 记录文件首个匹配
-                lastY = i; lastX = j;    // 持续更新文件末尾匹配
-                if (direction > 0) {    // 向下查找时选择首个符合起点条件的匹配
-                    if (bestY < 0 && (i > y || (i == y && (j > x || (inclusive && j == x))))) { bestY = i; bestX = j; }    // 记录最近的后继匹配
-                } else if (i < y || (i == y && (j < x || (inclusive && j == x)))) {    // 向上查找时持续记录起点之前的匹配
-                    bestY = i; bestX = j;    // 最后一个符合条件的位置就是最近的前驱
-                }    // 结束方向判断
-            }    // 结束本行匹配扫描
-        }    // 结束全文扫描
-    }    // 结束非空查询检查
-    if (bestY < 0) {    // 当前方向没有更多匹配时循环到文件另一端
-        bestY = direction > 0 ? firstY : lastY;    // 选择循环目标行
-        bestX = direction > 0 ? firstX : lastX;    // 选择循环目标字节位置
-    }    // 结束循环搜索处理
+    int bestY = -1, bestX = -1;    // 保存当前方向的最近匹配
+    if (E.searchLen > 0 && E.numrows > 0) {    // 空查询不扫描文件
+        int first = direction > 0 ? (y < E.numrows ? y : 0) : (y < E.numrows ? y : E.numrows - 1);    // 从当前行开始按方向搜索
+        for (int step = 0; step <= E.numrows; step++) {    // 最后一轮检查起始行的循环部分
+            int64_t index = (int64_t)first + (direction > 0 ? step : -step);    // 使用宽整数避免行号加减溢出
+            int i = (int)((index % E.numrows + E.numrows) % E.numrows);    // 到达文件边界时循环
+            erow *row = &E.row[i];    // 当前候选行
+            int hit = -1;    // 记录本行最近的匹配
+            for (int j = editorFindInRow(row, 0); j >= 0; j = editorFindInRow(row, j + E.searchLen)) {    // 保持原有非重叠匹配定义
+                if (step == 0 && i == y && (direction > 0 ? (j < x || (!inclusive && j == x)) : (j > x || (!inclusive && j == x)))) {    // 首轮排除光标另一侧的匹配
+                    if (direction < 0) break;    // 后续匹配只会更靠右
+                    continue;    // 向前搜索继续检查本行
+                }    // 结束起点限制
+                hit = j;    // 记录合法匹配
+                if (direction > 0) break;    // 向前只需首个匹配
+            }    // 结束本行查找
+            if (hit >= 0) { bestY = i; bestX = hit; break; }    // 找到结果立即停止，无须扫描剩余文件
+        }    // 结束循环搜索
+    }    // 结束非空查询
     E.matchY = bestY; E.matchX = bestX;    // 更新当前匹配高亮坐标
     E.searchChanged = 1;    // 搜索变化需要刷新文本区域
     if (bestY < 0) return 0;    // 无匹配时由调用方决定是否恢复光标或显示提示
@@ -3015,11 +3351,11 @@ static void editorProcessHexKey(int ch) {    // HEX 模式使用独立的输入�
     if (ch == PAGE_UP || ch == PAGE_DOWN) { editorHexMove(cols * (size_t)(editorHexHeight() > 0 ? editorHexHeight() : 1), ch == PAGE_DOWN); return; }    // 按窗口高度翻页
     if (ch == MOUSE_UP || ch == MOUSE_DOWN) { if (editorHexHeight() > 0) editorHexWheel(ch == MOUSE_DOWN); return; }    // 滚轮保持光标可见
     if (ch == MOUSE_CLICK) {    // 鼠标点击定位到 HEX 或 ASCII 字节
-        if (!screenChanged && E.mousey >= 2 && E.mousey <= E.screenrows) {    // 忽略旧布局、固定标题及状态栏点击
-            size_t row = E.hexTop + (size_t)(E.mousey - 2);    // 计算点击的字节行
-            int x = E.mousex - 1 - editorHexPrefix();    // 扣除偏移地址列
+        if (!screenChanged && G.mousey >= 3 && G.mousey <= G.screenrows + 1) {    // 忽略旧布局、固定标题及状态栏点击
+            size_t row = E.hexTop + (size_t)(G.mousey - 3);    // 计算点击的字节行
+            int x = G.mousex - 1 - editorHexPrefix();    // 扣除偏移地址列
             int byte = x >= 0 && x < (int)(3 * cols) ? x / 3 : -1;    // 计算 HEX 字节列
-            if (E.screencols >= editorHexPrefix() + (int)(4 * cols) + 2 && x > (int)(3 * cols) && x <= (int)(4 * cols)) byte = x - (int)(3 * cols) - 1;    // ASCII 区点击对应同一个字节
+            if (G.screencols >= editorHexPrefix() + (int)(4 * cols) + 2 && x > (int)(3 * cols) && x <= (int)(4 * cols)) byte = x - (int)(3 * cols) - 1;    // ASCII 区点击对应同一个字节
             if (byte >= 0 && row <= E.hexLen / cols) {    // 确保点击落在实际行
                 size_t base = row * cols;    // 计算行起始字节
                 E.hexPos = base + ((size_t)byte > E.hexLen - base ? E.hexLen - base : (size_t)byte);    // 限制点击位置到 EOF
@@ -3061,9 +3397,47 @@ static void editorProcessHexKey(int ch) {    // HEX 模式使用独立的输入�
     }    // 结束字节删除
 }    // 结束十六进制按键处理
 
+static void editorActivateBuffer(size_t index) {    // 常量时间切换活动缓冲区
+    if (index >= bufferCount) return;    // 忽略过期索引
+    if (activeIndex != index) {    // 仅在目标不同时切换
+        E.leaderPending = 0;    // 不让组合键跨文件生效
+        activeIndex = index; activeBuffer = buffers[index];    // 仅切换指针，不复制内容
+        screenChanged = 1;    // 失效上一个缓冲区的终端绘制缓存
+    }
+    editorEnsureTabVisible();    // 显示活动标签
+    tabDirty = 1;    // 重绘标签栏
+}
+
+static void editorTabMouse(int ch) {    // 处理标签栏鼠标操作
+    if (screenChanged || !tabDrawCount) return;    // 避免使用尚未更新的标签命中范围
+    if (ch == MOUSE_UP || ch == MOUSE_DOWN) {    // 鼠标滚轮浏览隐藏标签
+        if (ch == MOUSE_UP && tabFirst) { tabFirst--; tabDirty = 1; }    // 向左滚动
+        if (ch == MOUSE_DOWN && editorTabFitEnd(tabFirst) < bufferCount) { tabFirst++; tabDirty = 1; }    // 向右滚动
+        return;    // 滚轮不会修改文件光标
+    }
+    if (ch != MOUSE_CLICK || G.mousex < 1 || G.mousex > G.screencols || tabDirty) return;    // 仅响应左键点击
+    if (G.mousex == 1) { if (tabFirst) { tabFirst--; tabDirty = 1; } return; }    // 左箭头
+    if (G.mousex == tabRightColumn) {    // 右箭头所在列由实际标签宽度决定
+        if (tabFirst + tabDrawCount < bufferCount) { tabFirst++; tabDirty = 1; }    // 显示后续标签
+        return;    // 不改变活动文件
+    }
+    int column = 2;    // 第一个标签的实际起始列
+    for (size_t i = tabDrawFirst; i < tabDrawFirst + tabDrawCount; i++) {    // 遍历已绘制的可见标签
+        int width = editorTabWidth(i);    // 计算该标签的实际显示宽度
+        if (G.mousex >= column && G.mousex < column + width) {    // 检查鼠标是否落在当前标签范围内
+            if (G.mousex == column + width - 2) editorCloseBuffer(i, 0);    // 点击关闭符号执行安全关闭
+            else editorActivateBuffer(i);    // 点击标签其他区域切换缓冲区
+            return;    // 已完成本次鼠标操作
+        }
+        column += width;    // 移动到下一个标签起始列
+    }
+}
+
 static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unicode 按键或鼠标事件
     if (ch == PASTE_BEGIN) { pasteActive = 1; pasteCR = 0; return; }    // 开始粘贴，禁止将文本误认为命令
-    if (ch == PASTE_END) { pasteActive = 0; pasteCR = 0; return; }    // 粘贴结束，恢复正常按键处理
+    if (ch == PASTE_END) { pasteActive = 0; pasteCR = 0; return; }
+    if (!pasteActive && G.mousey == 1 && (ch == MOUSE_CLICK || ch == MOUSE_UP || ch == MOUSE_DOWN)) { editorTabMouse(ch); return; }    // 标签栏事件优先于文件编辑模式
+    if (pasteActive && E.mode == MODE_COMMAND) { editorCommandAppend(ch); return; }    // 粘贴路径不执行命令    // 粘贴结束，恢复正常按键处理
     if (E.hexView) {    // HEX 中仅搜索输入允许粘贴，禁止粘贴触发编辑或命令
         if (!pasteActive) editorProcessHexKey(ch);    // 正常处理键盘和鼠标事件
         else if (E.mode == MODE_SEARCH) editorHexSearchAppend(ch);    // 粘贴内容只作为查询字符处理
@@ -3103,6 +3477,10 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
             return;    // 本次按键只改变前缀状态
         }    // 结束空格前缀判断
     }    // 结束普通模式前缀处理
+    if (!E.filename && ch != ':' && ch != '\x1b') {    // 空工作区仅允许命令及退出组合键
+        if (ch == 'i' || ch == 'a' || ch == '/') editorSetStatusMessage(" No file: :edit <file>");    // 防止未命名内容无法安全保存
+        return;    // 不编辑空工作区
+    }
     if (E.mode == MODE_NORMAL && ch == '/') { editorBeginSearch(); return; }    // 普通模式按斜杠启动实时搜索
     if (E.mode == MODE_NORMAL && (ch == 'n' || ch == 'N')) {    // 普通模式在确认的搜索结果之间循环跳转
         if (E.searchLen) {    // 非空查询才允许跳转
@@ -3156,14 +3534,14 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
         case PAGE_UP:    // 向上翻页键
         case PAGE_DOWN:    // 向下翻页键
             {    // 建立翻页局部变量作用域
-                if (E.screenrows <= 0 || E.screencols <= 0) break;    // 窗口过小时不执行翻页
+                if (G.screenrows <= 0 || G.screencols <= 0) break;    // 窗口过小时不执行翻页
                 int target = E.cy < E.numrows ? editorRowCxToRx(&E.row[E.cy], E.cx) : 0; // 记录翻页前的显示列
                 int last = editorLastRow();    // 复用文件末尾行的统一计算规则
-                if (ch == PAGE_UP) E.cy = E.rowoff > E.screenrows ? E.rowoff - E.screenrows : 0; // 向上翻一屏
+                if (ch == PAGE_UP) E.cy = E.rowoff > G.screenrows ? E.rowoff - G.screenrows : 0; // 向上翻一屏
                 else {                        // 向下翻页时限制在文件末尾
-                    int distance = E.screenrows - 1; // 从当前屏幕底部继续翻页
+                    int distance = G.screenrows - 1; // 从当前屏幕底部继续翻页
                     E.cy = distance > last - E.rowoff ? last : E.rowoff + distance; // 先定位到当前屏幕底部
-                    E.cy += E.screenrows > last - E.cy ? last - E.cy : E.screenrows; // 再向下移动一屏
+                    E.cy += G.screenrows > last - E.cy ? last - E.cy : G.screenrows; // 再向下移动一屏
                 }    // 结束当前代码块
                 E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0; // 保持合法 UTF-8 边界
             }    // 结束当前代码块
@@ -3184,33 +3562,115 @@ static void editorProcessKeypress(int ch) {    // 处理已读取的完整 Unico
 // 初始化 --------------------------------------------------------------------
 
 // 初始化编辑器属性
-static void editorFreeBuffer(void) {    // 退出时释放编辑缓冲区及文件名
-    for (int i = 0; i < E.numrows; i++) {    // 遍历仍在使用的文本行
-        editorFreeRow(&E.row[i]);    // 统一释放当前行的所有资源
-    }    // 结束行资源释放
-    free(E.row);    // 释放行数组
-    free(E.hexData);    // 释放独立的原始字节缓冲区
-    free(E.filename);    // 释放文件路径
-    E.row = NULL; E.filename = NULL; E.numrows = 0;    // 清空编辑器缓冲区状态
-}    // 结束缓冲区清理函数
+static void editorFreeBuffer(void) {    // 释放当前缓冲区拥有的全部资源
+    editorFreeSyntax();    // 先释放语法树和每行高亮
+    for (int i = 0; i < E.numrows; i++) editorFreeRow(&E.row[i]);    // 释放文本行内容
+    free(E.row); free(E.hexData); free(E.filename); free(E.canonicalPath);    // 释放行数组、字节数据及路径
+    memset(&E, 0, sizeof(E));    // 防止重复清理悬空指针
+}
 
-static void initEditor(void) {    // 初始化编辑器启动时的非零默认值
-    // E 是全局变量，C 语言保证其数值成员为零、指针成员为空；本函数只在 main 中调用一次。
-    E.mode = MODE_NORMAL;    // 默认进入普通模式，禁止直接编辑正文
-    E.hexNibble = -1;    // 初始不存在未完成的十六进制输入
-    E.matchY = E.matchX = -1;    // 启动时没有当前搜索匹配
-    editorResetCommand();    // 补全候选默认使用 -1，命令缓冲区为空
-    E.eol = EOL_LF;    // 默认采用 Unix 换行符
-    E.syntaxDirty = 1;    // 第一帧需要计算语法高亮
-    E.batteryIcon = "BAT";    // 首次采样之前使用纯文本电池占位符
-}    // 结束编辑器初始化函数
+static void editorFreeAllBuffers(void) {    // 进程退出时逐个释放缓冲区
+    for (size_t i = 0; i < bufferCount; i++) {    // 遍历全部缓冲区
+        activeBuffer = buffers[i];    // 复用当前缓冲区释放函数
+        editorFreeBuffer();    // 释放内部资源
+        free(activeBuffer);    // 释放独立状态对象
+    }
+    free(buffers); buffers = NULL; bufferCount = bufferCapacity = 0;    // 释放缓冲区指针数组
+    activeBuffer = &initialBuffer;    // 避免退出期间引用已释放对象
+}
+
+static void initEditor(void) {    // 初始化文件独立状态
+    E.mode = MODE_NORMAL;    // 默认普通模式
+    E.hexNibble = -1;    // 尚未输入高四位
+    E.matchY = E.matchX = -1;    // 没有当前搜索匹配
+    editorResetCommand();    // 初始化命令状态
+    E.eol = EOL_LF;    // 新文本默认使用LF
+    E.syntaxDirty = 1;    // 首次绘制更新文本缓存
+}
+
+static int editorEditPath(const char *name) {    // 打开、新建或激活已有文件
+    char *canonical = realpath(name, NULL);    // 解析现有路径的规范名称
+    if (!canonical && errno == ENOENT) canonical = editorNewFilePath(name);    // 验证新文件的路径
+    if (!canonical) { editorSetStatusMessage(" Open failed: %s", strerror(errno)); return -1; }    // 路径无效时保留当前文件
+    for (size_t i = 0; i < bufferCount; i++) {    // 避免重复打开同一路径
+        if (!strcmp(buffers[i]->canonicalPath, canonical)) {    // 识别相对路径、绝对路径及符号链接别名
+            free(canonical); editorActivateBuffer(i); return 0;    // 直接复用已有内存缓冲区
+        }
+    }
+    if (bufferCount == bufferCapacity) {    // 按需扩展指针数组
+        if (bufferCount >= SIZE_MAX / sizeof(*buffers) - 1) { free(canonical); editorSetStatusMessage(" Too many buffers"); return -1; }    // 防止乘法溢出
+        size_t capacity = editorGrowCapacity(bufferCapacity, bufferCount + 1);    // 几何扩容
+        if (capacity > SIZE_MAX / sizeof(*buffers)) capacity = bufferCount + 1;    // 保证分配大小合法
+        buffers = xrealloc(buffers, capacity * sizeof(*buffers)); bufferCapacity = capacity;    // 更新缓冲区列表
+    }
+    editorConfig *previous = activeBuffer;    // 失败时恢复旧活动文件
+    editorConfig *candidate = xmalloc(sizeof(*candidate));    // 为新文件分配独立状态
+    memset(candidate, 0, sizeof(*candidate));    // 初始化全部成员
+    activeBuffer = candidate; initEditor();    // 使原有文件读取函数操作新缓冲区
+    E.canonicalPath = canonical;    // 转移规范路径所有权
+    if (editorOpen(name) < 0) {    // 读取错误不能关闭现有文件
+        int error = errno;    // 保存错误原因
+        editorFreeBuffer(); free(candidate); activeBuffer = previous;    // 释放失败的候选文件并恢复活动指针
+        editorSetStatusMessage(" Open failed: %s", strerror(error));    // 在原缓冲区显示错误
+        return -1;    // 不向标签栏添加失败的文件
+    }
+    if (previous != &initialBuffer) previous->leaderPending = 0;    // 切换时取消旧文件未完成的组合键
+    buffers[bufferCount] = candidate;    // 将新文件加入标签列表
+    activeIndex = bufferCount++;    // 激活新缓冲区
+    editorInitTreeSitter();    // 初始化当前文件的语法解析器
+    screenChanged = tabDirty = 1;    // 重新绘制新文件及标签栏
+    editorEnsureTabVisible();    // 将新标签滚动到可见范围
+    return 0;    // 成功打开或创建缓冲区
+}
+
+static int editorEditBuffer(const char *name) {    // 支持常用的主目录路径简写
+    if (name[0] != '~' || name[1] != '/') return editorEditPath(name);    // 普通路径无需转换
+    const char *home = getenv("HOME");    // 获取当前用户的主目录
+    if (!home || !*home) { editorSetStatusMessage(" Open failed: HOME is not set"); return -1; }    // 无主目录时不猜测路径
+    size_t n = strlen(home), m = strlen(name + 1);    // 计算拼接所需的字节数
+    if (m >= SIZE_MAX - n) { editorSetStatusMessage(" Open failed: path too long"); return -1; }    // 防止长度溢出
+    char *path = xmalloc(n + m + 1);    // 分配展开后的完整路径
+    memcpy(path, home, n); memcpy(path + n, name + 1, m + 1);    // 拼接主目录及相对后缀
+    int result = editorEditPath(path);    // 使用正常文件打开逻辑
+    free(path);    // 释放临时路径
+    return result;    // 传递打开结果
+}
+
+static void editorCloseBuffer(size_t index, int force) {    // 关闭指定文件并保护未保存内容
+    if (index >= bufferCount) { editorSetStatusMessage(" No buffer to close"); return; }    // 空工作区没有可关闭缓冲区
+    editorConfig *target = buffers[index];    // 找到需要关闭的缓冲区
+    if (target->dirty && !force) {    // 安全关闭不允许丢失修改
+        if (index != activeIndex) editorActivateBuffer(index);    // 激活未保存的目标，便于保存或强制关闭
+        E.mode = MODE_NORMAL; E.hexEditing = 0; E.hexNibble = -1; E.leaderPending = 0;    // 返回导航状态以显示安全提示
+        editorResetCommand();    // 不保留已被关闭操作打断的命令
+        editorSetStatusMessage(" Unsaved changes: :write or :close!");    // 提示安全关闭方法
+        return;    // 保留文件内容和标签
+    }
+    if (bufferCount == 1) {    // 关闭最后一个文件后保留空工作区
+        activeBuffer = target; editorFreeBuffer(); free(target);    // 释放最后一个文件的全部资源
+        bufferCount = activeIndex = tabFirst = 0;    // 重置缓冲区与标签索引
+        activeBuffer = &initialBuffer; memset(&E, 0, sizeof(E)); initEditor();    // 回到可执行edit命令的空工作区
+        screenChanged = tabDirty = 1;    // 清除原有内容和标签
+        return;    // 只有quit命令才退出程序
+    }
+    editorConfig *previous = activeBuffer;    // 保存未关闭的活动文件指针
+    activeBuffer = target; editorFreeBuffer(); free(target);    // 释放目标缓冲区及语法资源
+    memmove(buffers + index, buffers + index + 1, (bufferCount - index - 1) * sizeof(*buffers));    // 压缩指针列表
+    bufferCount--;    // 更新缓冲区数量
+    if (index == activeIndex) {    // 当前文件被关闭
+        if (activeIndex >= bufferCount) activeIndex = bufferCount - 1;    // 优先选右侧，其次左侧文件
+        activeBuffer = buffers[activeIndex];    // 激活邻近缓冲区
+        screenChanged = 1;    // 刷新整个文件视图
+    } else {    // 关闭非活动文件时保持原文件
+        if (index < activeIndex) activeIndex--;    // 修正移动后的活动索引
+        activeBuffer = previous;    // 恢复原活动指针
+    }
+    if (tabFirst >= bufferCount) tabFirst = bufferCount - 1;    // 修正标签滚动范围
+    editorEnsureTabVisible(); tabDirty = 1;    // 更新标签栏
+}
 
 int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
-    if (argc != 2) {    // 检查是否恰好提供一个文件名
-        fprintf(stderr, "用法: %s file\n", argv[0]);    // 向标准错误输出正确调用方式
-        return EXIT_FAILURE;    // 以失败状态返回
-    }    // 结束当前代码块
-    char *filename = argv[1];    // 获取命令行提供的文件名
+    // 支持启动时一次打开多个文件，或不带文件进入空工作区
 
     // 使用系统 UTF-8 locale；如果环境为 C/POSIX，尝试常见 UTF-8 locale
     setlocale(LC_CTYPE, "");                   // 优先采用用户终端的字符环境
@@ -3223,11 +3683,17 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
     }    // 结束当前代码块
     editorInstallSignals();    // 在进入 Raw Mode 前安装退出处理
     enableRawMode();    // 进入 Raw Mode，直接接收终端字节输入
-    initEditor();    // 初始化编辑器运行状态
-    if (atexit(editorFreeBuffer) != 0) { errno = ENOMEM; die("atexit buffer"); }    // 注册缓冲区清理，语法清理会先执行    // 初始化编辑器运行状态
-    editorOpen(filename);    // 读取指定文件并构建行及渲染缓存
-
-    editorInitTreeSitter();    // 打开 .c 或 .h 文件时初始化高亮；正常启动不主动显示帮助，仅保留真实错误提示
+    initEditor();    // 初始化启动占位缓冲区
+    for (int i = 0; i < 2; i++) G.resourceUsage[i] = -1;    // 系统资源数据首次采样前不可用
+    G.batteryIcon = "BAT";    // 初始化共享电池图标
+    if (atexit(editorFreeAllBuffers) != 0) { errno = ENOMEM; die("atexit buffers"); }    // 注册统一缓冲区清理
+    editorUpdateWindowSize();    // 获取标签栏所需的窗口尺寸
+    char startupError[sizeof(E.statusmsg)] = "";    // 保留启动期间最后一个打开错误
+    for (int i = 1; i < argc; i++) {    // 依次打开命令行参数中的文件
+        if (editorEditBuffer(argv[i]) < 0) snprintf(startupError, sizeof(startupError), "%s", E.statusmsg);    // 其余文件仍可继续打开
+    }
+    if (bufferCount) editorActivateBuffer(0);    // 默认显示第一个成功打开的文件
+    if (*startupError) editorSetStatusMessage("%s", startupError);    // 在当前工作区报告失败原因
 
     editorRefreshScreen();    // 启动时立即绘制第一帧
     int64_t nextFrame = editorNowMs() + FRAME_INTERVAL_MS;    // 记录下一次允许绘制的最早时间
@@ -3236,9 +3702,9 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
         int64_t now = editorNowMs();    // 取得当前单调时钟时间
         int timeout = INPUT_IDLE_MS;    // 空闲时最多等待一百毫秒，以检查尺寸和消息过期
         if (pendingFrame) timeout = now < nextFrame ? (int)(nextFrame - now) : 0;    // 有待绘制变化时等待到下一帧
-        int64_t batteryWake = nextBattery > nextFrame ? nextBattery : nextFrame;    // 电池到期时唤醒事件循环，但不突破屏幕帧率上限
-        if (batteryWake <= now) timeout = 0;    // 电池采样已到期，立即处理本轮刷新
-        else if (batteryWake - now < timeout) timeout = (int)(batteryWake - now);    // 避免空闲等待越过下一次电池采样期限
+        int64_t statusWake = nextStatusSample > nextFrame ? nextStatusSample : nextFrame;    // 系统采样到期时唤醒事件循环，但不突破屏幕帧率上限
+        if (statusWake <= now) timeout = 0;    // 系统采样已到期，立即处理本轮刷新
+        else if (statusWake - now < timeout) timeout = (int)(statusWake - now);    // 避免空闲等待越过下一次系统采样期限
         if (inputPos < inputLen) timeout = 0;    // 已有缓存输入时无需再次等待终端
         struct pollfd fd = {STDIN_FILENO, POLLIN, 0};    // 监听终端是否有可读取的输入
         int ready = poll(&fd, 1, timeout);    // 等待输入或刷新期限，空闲时不占用 CPU 忙等
@@ -3246,13 +3712,13 @@ int main(int argc, char *argv[]) {    // 程序入口，接收命令行参数
         if (ready < 0 && errno != EINTR) die("等待终端输入失败");    // 除信号中断外的错误均安全退出
         if (ready > 0 && (fd.revents & (POLLERR | POLLNVAL | POLLHUP))) break;    // 终端断开时退出并恢复终端属性
         if (editorUpdateWindowSize()) pendingFrame = 1;    // 缩放时安排一帧完整重绘
-        if (E.screenrows > 0 && E.screencols > 0 && screenChanged) editorScroll();    // 先按新尺寸校正偏移再处理输入
+        if (G.screenrows > 0 && G.screencols > 0 && screenChanged) editorScroll();    // 先按新尺寸校正偏移再处理输入
         int64_t batchEnd = editorNowMs() + FRAME_INTERVAL_MS / 2;    // 限制每批输入处理时间，避免高频滚轮长时间阻塞绘制
         for (int i = 0; i < INPUT_BATCH_MAX && !stopSignal; i++) {    // 合并多个已经到达的键盘和鼠标事件
             int key = editorReadKey();    // 非阻塞读取完整的 Unicode 或终端事件
             if (key != -1) {    // 只有完整事件才更新编辑器状态
                 editorProcessKeypress(key);    // 逐个处理事件，保持键盘和鼠标的输入顺序
-                if (E.screenrows > 0 && E.screencols > 0) editorScroll();    // 每次处理后校正视图，使下一事件使用正确位置
+                if (G.screenrows > 0 && G.screencols > 0) editorScroll();    // 每次处理后校正视图，使下一事件使用正确位置
                 pendingFrame = 1;    // 将所有连续事件的画面变化合并到下一帧
             } else if (inputPos == inputLen) break;    // 没有更多缓存输入时结束本批，残缺序列留待下次
             if (editorNowMs() >= batchEnd) break;    // 到达处理预算时将剩余输入留给下一轮
