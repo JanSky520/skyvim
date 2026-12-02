@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <locale.h>
@@ -45,6 +46,8 @@
 
 extern const TSLanguage *tree_sitter_c(void);
 extern const TSLanguage *tree_sitter_nasm(void);
+extern const TSLanguage *tree_sitter_markdown(void);
+extern const TSLanguage *tree_sitter_markdown_inline(void);
 
 #ifndef INDENT_GUIDES
 #define INDENT_GUIDES 1
@@ -85,6 +88,9 @@ extern const TSLanguage *tree_sitter_nasm(void);
 #endif
 #if NERD_FILE_ICON_WIDTH != 1 && NERD_FILE_ICON_WIDTH != 2
 #error "NERD_FILE_ICON_WIDTH must be 1 or 2"
+#endif
+#ifndef NERD_MARKDOWN_ICONS
+#define NERD_MARKDOWN_ICONS NERD_FILE_ICONS
 #endif
 #ifndef NERD_STATUS_ICONS
 #define NERD_STATUS_ICONS 1
@@ -161,7 +167,8 @@ enum editorEol {
 enum syntaxLanguage {
     SYNTAX_NONE,
     SYNTAX_C,
-    SYNTAX_NASM
+    SYNTAX_NASM,
+    SYNTAX_MARKDOWN
 };
 
 enum editorHighlight {
@@ -183,7 +190,16 @@ enum editorHighlight {
     HL_RAINBOW_3,
     HL_RAINBOW_4,
     HL_RAINBOW_5,
-    HL_RAINBOW_COUNT
+    HL_RAINBOW_COUNT,
+    HL_MD_QUOTE = HL_RAINBOW_COUNT,
+    HL_MD_HEADING,
+    HL_MD_MARKER,
+    HL_MD_EMPHASIS,
+    HL_MD_STRONG,
+    HL_MD_STRIKE,
+    HL_MD_LINK,
+    HL_MD_CODE,
+    HL_MD_FENCE
 };
 
 enum editorEncoding {
@@ -194,6 +210,51 @@ enum editorEncoding {
 };
 
 typedef struct columnCheckpoint { int cx, rx; } columnCheckpoint;
+
+enum markdownAttribute {
+    MD_BOLD = 1, MD_ITALIC = 2, MD_UNDERLINE = 4, MD_STRIKE = 8
+};
+
+enum markdownDisplayKind {
+    MD_HIDE = 64, MD_BULLET, MD_CHECK, MD_UNCHECK, MD_QUOTE_BAR, MD_RULE,
+    MD_FENCE_BAR, MD_TABLE_EDGE, MD_TABLE_LINE, MD_TABLE_CROSS, MD_PADDING, MD_HEADING_ICON,
+    MD_HEADING_1 = 80, MD_HEADING_6 = 85, MD_CODE_BG = 86,
+    MD_INJECT_BASE = 96
+};
+
+typedef struct markdownRun {
+    uint32_t from, to, hl;
+} markdownRun;
+
+typedef struct markdownRowPaint {
+    markdownRun *old, *next;
+    size_t oldCount, nextCount, oldCapacity, nextCapacity;
+    int size;
+    unsigned char *attrs;
+    markdownRun *layout;
+    size_t layoutCount, layoutCapacity;
+    int heading, codeBlock, layoutTemporary;
+} markdownRowPaint;
+
+typedef struct markdownSpan {
+    TSPoint start, end;
+    unsigned char hl;
+} markdownSpan;
+
+typedef struct markdownInlineCache {
+    struct markdownInlineCache *next;
+    TSRange *ranges;
+    uint32_t rangeCount, sourceLength;
+    int kind;
+    char *source;
+    markdownSpan *spans;
+    size_t spanCount, spanCapacity, cost;
+} markdownInlineCache;
+
+#define MD_CACHE_MAX_ENTRIES 64u
+#define MD_CACHE_MAX_BYTES (512u * 1024u)
+#define MD_CACHE_MAX_SOURCE (32u * 1024u)
+#define MD_CACHE_MAX_SPANS 4096u
 
 typedef struct erow {
     size_t capacity;
@@ -207,6 +268,7 @@ typedef struct erow {
     char *chars;
     int simpleAscii;
     unsigned char *hl;
+    markdownRowPaint *mdPaint;
     int eol;
     enum editorEncoding encoding;
 } erow;
@@ -293,6 +355,9 @@ typedef struct editorConfig {
     TSQuery *query;
     int syntaxDirty;
     int syntaxLimited;
+    int mdSourceView;
+    markdownInlineCache *mdInlineCache;
+    size_t mdCacheCount, mdCacheBytes;
     char statusmsg[80];
     time_t statusmsg_time;
     int encodingCounts[ENCODING_COUNT];
@@ -327,6 +392,11 @@ typedef struct editorGlobal {
 } editorGlobal;
 static TSQuery *sharedCQuery, *sharedBracketQuery;
 static TSQuery *sharedNasmQuery, *sharedNasmBracketQuery;
+static TSQuery *sharedMarkdownQuery, *sharedMarkdownInlineQuery;
+static TSParser *sharedMarkdownInlineParser;
+static TSParser *sharedMarkdownCodeParsers[2];
+static TSQueryCursor *sharedMarkdownCodeCursor;
+static TSQueryCursor *sharedMarkdownInlineCursor;
 static TSQueryCursor *sharedQueryCursor;
 static editorGlobal G;
 static editorConfig initialBuffer;
@@ -337,9 +407,12 @@ static size_t bufferCount, bufferCapacity, activeIndex, tabFirst;
 static int tabDirty = 1, tabLastDirty = -1;
 static int tabRightColumn;
 static size_t tabDrawFirst, tabDrawCount;
+static editorConfig *markdownDrawnBuffer;
+static int markdownDrawnMode, markdownDrawnFocus, markdownDrawnRowoff, markdownDrawnColoff;
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd);
 static void editorSyntaxBeforeInlineEdit(int y, int x, const char *removed, int removedLen, const char *added, int addedLen);
 static int editorSyntaxContext(void);
+static int editorMarkdownPairContext(int *context, int *nasm);
 static int editorFindBracketMate(int y, int x, TSPoint *mate);
 static void editorFreeBuffer(void);
 static void initEditor(void);
@@ -937,9 +1010,23 @@ static void editorInsertRow(int at, const char *s, size_t len) {
     E.syntaxBytes++;
 }
 
+static void editorFreeRowHighlights(erow *row) {
+    free(row->hl);
+    row->hl = NULL;
+    row->hlCapacity = 0;
+    if (row->mdPaint) {
+        free(row->mdPaint->old);
+        free(row->mdPaint->next);
+        free(row->mdPaint->attrs);
+        free(row->mdPaint->layout);
+        free(row->mdPaint);
+        row->mdPaint = NULL;
+    }
+}
+
 static void editorFreeRow(erow *row) {
     free(row->chars);
-    free(row->hl);
+    editorFreeRowHighlights(row);
     free(row->columns);
 }
 
@@ -1014,14 +1101,37 @@ static void editorRowDelChar(erow *row, int at) {
     E.dirty = 1;
 }
 
+static int editorMarkdownEscaped(const erow *row, int x) {
+    int escaped = 0;
+    while (x > 0 && row->chars[x - 1] == '\\') { x--; escaped = !escaped; }
+    return escaped;
+}
+
 static void editorInsertChar(int c, int autoPair) {
     char bytes[4];
     int n = utf8Encode(c, bytes);
     if (n == 0) return;
     int advance = n;
     int context = 0;
-    int syntaxAware = autoPair && E.parser && c < 128 && strchr("()[]{}\"'", c) != NULL;
+    int syntaxAware = autoPair && E.parser && E.syntaxLanguage != SYNTAX_MARKDOWN && c < 128 && strchr("()[]{}\"'", c) != NULL;
+    int markdownNasm = 0;
     if (syntaxAware) context = editorSyntaxContext();
+    if (autoPair && E.syntaxLanguage == SYNTAX_MARKDOWN && c < 128 && strchr("()[]{}\"'", c)) {
+        int kind = editorMarkdownPairContext(&context, &markdownNasm);
+        if (kind == 2) autoPair = 0;
+        else if (kind == 1) syntaxAware = 1;
+        else {
+            if (c == '\'' || c == '"') autoPair = 0;
+            if (E.cy < E.numrows) {
+                erow *row = &E.row[E.cy];
+                if (editorMarkdownEscaped(row, E.cx)) autoPair = 0;
+                if (autoPair && strchr(")]}", c) && E.cx < row->size && row->chars[E.cx] == c) {
+                    E.cx = editorRowBoundary(row, E.cx + 1);
+                    return;
+                }
+            }
+        }
+    }
     if (syntaxAware && context == 0 && (c == ')' || c == ']' || c == '}') && E.cy < E.numrows && E.cx < E.row[E.cy].size && E.row[E.cy].chars[E.cx] == c) {
         E.cx = editorRowBoundary(&E.row[E.cy], E.cx + 1);
         return;
@@ -1032,7 +1142,7 @@ static void editorInsertChar(int c, int autoPair) {
             int escaped = 0;
             if (E.cy < E.numrows) {
                 erow *row = &E.row[E.cy];
-                if (E.syntaxLanguage != SYNTAX_NASM)
+                if (E.syntaxLanguage != SYNTAX_NASM && !markdownNasm)
                     for (int i = E.cx; i > 0 && row->chars[i - 1] == '\\'; i--) escaped = !escaped;
                 if (!escaped && (!syntaxAware || context == (c == '"' ? 2 : 3)) && E.cx < row->size && row->chars[E.cx] == c) {
                     E.cx = editorRowBoundary(row, E.cx + 1);
@@ -1655,6 +1765,27 @@ static const char nasmHighlightQuery[] =
     " (preproc_push) (preproc_pop) (preproc_repl) (preproc_stacksize)\n"
     " (preproc_local) (preproc_reporting) (preproc_pragma) (preproc_line) (preproc_clear)] @directive\n";
 
+static const char markdownHighlightQuery[] =
+    "[(atx_heading) (setext_heading) (pipe_table_header)] @md_heading\n"
+    "[(block_quote_marker) (block_continuation)] @md_quote\n"
+    "[(list_marker_plus) (list_marker_minus) (list_marker_star) (list_marker_dot) (list_marker_parenthesis) (thematic_break) (pipe_table_delimiter_row) (task_list_marker_checked) (task_list_marker_unchecked)] @md_marker\n"
+    "[(code_fence_content) (indented_code_block) (link_title)] @md_code\n"
+    "[(fenced_code_block_delimiter) (info_string)] @md_fence\n"
+    "[(link_label) (link_destination)] @md_link\n"
+    "[(inline) (pipe_table_cell)] @md_inline\n"
+    "(pipe_table) @md_table\n";
+
+static const char markdownInlineHighlightQuery[] =
+    "(emphasis) @md_emphasis\n"
+    "(strong_emphasis) @md_strong\n"
+    "(strikethrough) @md_strike\n"
+    "[(link_text) (link_label) (link_destination) (image_description) (uri_autolink) (email_autolink)] @md_link\n"
+    "(inline_link [\"[\" \"]\" \"(\" \")\"] @md_link)\n"
+    "(image [\"!\" \"[\" \"]\" \"(\" \")\"] @md_link)\n"
+    "[(code_span) (link_title)] @md_code\n"
+    "[(backslash_escape) (hard_line_break)] @md_marker\n"
+    "[(emphasis_delimiter) (code_span_delimiter)] @md_conceal\n";
+
 static unsigned char editorSyntaxType(const char *name, uint32_t len) {
     static const struct {
         const char *name;
@@ -1670,7 +1801,16 @@ static unsigned char editorSyntaxType(const char *name, uint32_t len) {
         {"function", HL_FUNCTION},
         {"keyword", HL_KEYWORD},
         {"preprocessor", HL_PREPROCESSOR},
-        {"operator", HL_OPERATOR}
+        {"operator", HL_OPERATOR},
+        {"md_quote", HL_MD_QUOTE},
+        {"md_heading", HL_MD_HEADING},
+        {"md_marker", HL_MD_MARKER},
+        {"md_emphasis", HL_MD_EMPHASIS},
+        {"md_strong", HL_MD_STRONG},
+        {"md_strike", HL_MD_STRIKE},
+        {"md_link", HL_MD_LINK},
+        {"md_code", HL_MD_CODE},
+        {"md_fence", HL_MD_FENCE}
     };
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         if (strlen(types[i].name) == len && memcmp(name, types[i].name, len) == 0)
@@ -1698,19 +1838,41 @@ static const char *editorSyntaxToColor(unsigned char hl) {
         case HL_RAINBOW_4: return MOCHA_PEACH;
         case HL_RAINBOW_5: return MOCHA_PINK;
         case HL_OPERATOR: return MOCHA_SKY;
+        case HL_MD_QUOTE: return MOCHA_TEAL;
+        case HL_MD_HEADING: return MOCHA_MAUVE;
+        case HL_MD_MARKER: return MOCHA_YELLOW;
+        case HL_MD_EMPHASIS: return MOCHA_PINK;
+        case HL_MD_STRONG: return MOCHA_PEACH;
+        case HL_MD_STRIKE: return MOCHA_OVERLAY;
+        case HL_MD_LINK: return MOCHA_BLUE;
+        case HL_MD_CODE: return MOCHA_GREEN;
+        case HL_MD_FENCE: return MOCHA_TEAL;
         default: return MOCHA_TEXT;
     }
 }
 
-static void editorSyntaxClear(void) {
-    for (int i = 0; i < E.numrows; i++) {
-        free(E.row[i].hl);
-        E.row[i].hlCapacity = 0;
-        E.row[i].hl = NULL;
+static void editorMarkdownFreeCacheEntry(markdownInlineCache *entry) {
+    free(entry->ranges);
+    free(entry->source);
+    free(entry->spans);
+    free(entry);
+}
+
+static void editorMarkdownClearCache(void) {
+    while (E.mdInlineCache) {
+        markdownInlineCache *entry = E.mdInlineCache;
+        E.mdInlineCache = entry->next;
+        editorMarkdownFreeCacheEntry(entry);
     }
+    E.mdCacheCount = E.mdCacheBytes = 0;
+}
+
+static void editorSyntaxClear(void) {
+    for (int i = 0; i < E.numrows; i++) editorFreeRowHighlights(&E.row[i]);
 }
 
 static void editorSyntaxResetTree(void) {
+    editorMarkdownClearCache();
     if (E.syntaxTree) ts_tree_delete(E.syntaxTree);
     E.syntaxTree = NULL;
     free(E.syntaxBrackets);
@@ -1723,7 +1885,7 @@ static void editorSyntaxResetTree(void) {
     E.syntaxPaintFirst = E.syntaxPaintEnd = 0;
     int cacheEnd = E.syntaxCacheEnd < E.numrows ? E.syntaxCacheEnd : E.numrows;
     for (int y = E.syntaxCacheFirst; y < cacheEnd; y++) {
-        free(E.row[y].hl); E.row[y].hl = NULL; E.row[y].hlCapacity = 0;
+        editorFreeRowHighlights(&E.row[y]);
     }
     E.syntaxCacheFirst = E.syntaxCacheEnd = 0;
     E.guideValid = 0; E.guide = (indentScope){0};
@@ -1865,7 +2027,12 @@ static int editorInitTreeSitter(void) {
     const TSLanguage *language;
     TSQuery **shared;
     const char *query;
-    if (!strcasecmp(ext, ".asm") || !strcasecmp(ext, ".nasm") || !strcasecmp(ext, ".inc")) {
+    if (!strcasecmp(ext, ".md") || !strcasecmp(ext, ".markdown") || !strcasecmp(ext, ".mdown") || !strcasecmp(ext, ".mkd")) {
+        E.syntaxLanguage = SYNTAX_MARKDOWN;
+        language = tree_sitter_markdown();
+        shared = &sharedMarkdownQuery;
+        query = markdownHighlightQuery;
+    } else if (!strcasecmp(ext, ".asm") || !strcasecmp(ext, ".nasm") || !strcasecmp(ext, ".inc")) {
         E.syntaxLanguage = SYNTAX_NASM;
         language = tree_sitter_nasm();
         shared = &sharedNasmQuery;
@@ -1891,14 +2058,133 @@ static int editorInitTreeSitter(void) {
         editorSetStatusMessage(" Tree-sitter query error %d at %u", (int)errorType, (unsigned int)errorOffset);
         return -1;
     }
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+        if (!sharedMarkdownInlineParser) {
+            TSParser *parser = ts_parser_new();
+            if (parser && ts_parser_set_language(parser, tree_sitter_markdown_inline())) sharedMarkdownInlineParser = parser;
+            else if (parser) ts_parser_delete(parser);
+        }
+        if (!sharedMarkdownInlineQuery)
+            sharedMarkdownInlineQuery = ts_query_new(tree_sitter_markdown_inline(), markdownInlineHighlightQuery,
+                (uint32_t)(sizeof(markdownInlineHighlightQuery) - 1), &errorOffset, &errorType);
+        if (!sharedMarkdownInlineCursor) sharedMarkdownInlineCursor = ts_query_cursor_new();
+        if (!sharedMarkdownInlineParser || !sharedMarkdownInlineQuery || !sharedMarkdownInlineCursor) {
+            editorFreeSyntax();
+            editorSetStatusMessage(" Markdown inline initialization failed (%d at %u)", (int)errorType, (unsigned int)errorOffset);
+            return -1;
+        }
+    }
     E.syntaxDirty = E.syntaxParseDirty = E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
     return 1;
 }
 
-static void editorSyntaxPaint(TSNode node, unsigned char hl) {
+static unsigned char editorMarkdownAttributes(unsigned char hl) {
+    switch (hl) {
+        case HL_MD_HEADING: case HL_MD_STRONG: return MD_BOLD;
+        case HL_MD_EMPHASIS: return MD_ITALIC;
+        case HL_MD_LINK: return MD_UNDERLINE;
+        case HL_MD_STRIKE: return MD_STRIKE;
+        default: return 0;
+    }
+}
+
+static void editorMarkdownAddRun(erow *row, uint32_t from, uint32_t to, uint32_t hl) {
+    if (from > to || (from == to && ((hl & 255u) < MD_HIDE || (hl & 255u) == MD_HIDE))) return;
+    if (!row->mdPaint) { row->mdPaint = xmalloc(sizeof(*row->mdPaint)); *row->mdPaint = (markdownRowPaint){0}; }
+    markdownRowPaint *paint = row->mdPaint;
+    if (paint->nextCount == paint->nextCapacity) {
+        paint->nextCapacity = editorGrowCapacity(paint->nextCapacity, paint->nextCount + 1);
+        paint->next = xrealloc(paint->next, paint->nextCapacity * sizeof(*paint->next));
+    }
+    paint->next[paint->nextCount++] = (markdownRun){from, to, hl};
+}
+
+static int editorMarkdownRunCompare(const void *a, const void *b) {
+    const markdownRun *x = a, *y = b;
+    if (x->from != y->from) return x->from < y->from ? -1 : 1;
+    if ((x->from == x->to) != (y->from == y->to)) return x->from == x->to ? -1 : 1;
+    if (x->to != y->to) return x->to > y->to ? -1 : 1;
+    return x->hl < y->hl ? -1 : x->hl > y->hl;
+}
+
+static void editorMarkdownBuildLayout(markdownRowPaint *paint) {
+    paint->layoutCount = 0;
+    paint->heading = paint->codeBlock = 0;
+    for (size_t i = 0; i < paint->nextCount; i++) {
+        markdownRun run = paint->next[i];
+        unsigned int kind = run.hl & 255u;
+        if (kind >= MD_HEADING_1 && kind <= MD_HEADING_6) paint->heading = (int)(kind - MD_HEADING_1 + 1);
+        else if (kind == MD_CODE_BG) paint->codeBlock = 1;
+        else if (kind >= MD_HIDE && kind <= MD_HEADING_ICON) {
+            if (paint->layoutCount == paint->layoutCapacity) {
+                paint->layoutCapacity = editorGrowCapacity(paint->layoutCapacity, paint->layoutCount + 1);
+                paint->layout = xrealloc(paint->layout, paint->layoutCapacity * sizeof(*paint->layout));
+            }
+            paint->layout[paint->layoutCount++] = run;
+        }
+    }
+    if (paint->layoutCount > 1) qsort(paint->layout, paint->layoutCount, sizeof(*paint->layout), editorMarkdownRunCompare);
+    size_t used = 0;
+    for (size_t i = 0; i < paint->layoutCount; i++) {
+        markdownRun run = paint->layout[i];
+        if (used && run.from < paint->layout[used - 1].to) {
+            if ((run.hl & 255u) == MD_HIDE && (paint->layout[used - 1].hl & 255u) == MD_HIDE && run.to > paint->layout[used - 1].to)
+                paint->layout[used - 1].to = run.to;
+            continue;
+        }
+        if (used && run.from == run.to && run.from == paint->layout[used - 1].from && run.hl == paint->layout[used - 1].hl) continue;
+        paint->layout[used++] = run;
+    }
+    paint->layoutCount = used;
+}
+
+static void editorMarkdownFinishRow(erow *row) {
+    markdownRowPaint *paint = row->mdPaint;
+    if (!paint) return;
+    if (!paint->nextCount) { editorFreeRowHighlights(row); return; }
+    int same = paint->size == row->size && paint->oldCount == paint->nextCount &&
+        (!paint->nextCount || !memcmp(paint->old, paint->next, paint->nextCount * sizeof(*paint->next)));
+    if (!same || paint->layoutTemporary) editorMarkdownBuildLayout(paint);
+    paint->layoutTemporary = 0;
+    if (!same || (row->size && !row->hl)) {
+        if ((size_t)row->size > row->hlCapacity) {
+            row->hlCapacity = editorGrowCapacity(row->hlCapacity, (size_t)row->size);
+            row->hl = xrealloc(row->hl, row->hlCapacity);
+            paint->attrs = xrealloc(paint->attrs, row->hlCapacity);
+        } else if (row->size && !paint->attrs) paint->attrs = xmalloc(row->hlCapacity);
+        if (row->size) {
+            memset(row->hl, HL_NORMAL, (size_t)row->size);
+            memset(paint->attrs, 0, (size_t)row->size);
+        }
+        for (size_t i = 0; i < paint->nextCount; i++) {
+            markdownRun run = paint->next[i];
+            if (run.hl >= MD_HIDE) continue;
+            unsigned char attr = editorMarkdownAttributes((unsigned char)run.hl);
+            for (uint32_t x = run.from; x < run.to; x++) {
+                if (run.hl > row->hl[x]) row->hl[x] = (unsigned char)run.hl;
+                paint->attrs[x] |= attr;
+            }
+        }
+        for (size_t i = 0; i < paint->nextCount; i++) {
+            markdownRun run = paint->next[i];
+            if (run.hl < MD_INJECT_BASE || run.hl >= MD_INJECT_BASE + HL_RAINBOW_COUNT) continue;
+            unsigned char color = (unsigned char)(run.hl - MD_INJECT_BASE);
+            for (uint32_t x = run.from; x < run.to; x++) {
+                if (row->hl[x] >= HL_MD_QUOTE || row->hl[x] < color) row->hl[x] = color;
+                paint->attrs[x] = 0;
+            }
+        }
+        paint->size = row->size;
+        markdownRun *swap = paint->old;
+        size_t capacity = paint->oldCapacity;
+        paint->old = paint->next; paint->oldCount = paint->nextCount; paint->oldCapacity = paint->nextCapacity;
+        paint->next = swap; paint->nextCapacity = capacity;
+    }
+    paint->nextCount = 0;
+}
+
+static void editorSyntaxPaintRange(TSPoint start, TSPoint end, unsigned char hl) {
     if (hl == HL_NORMAL) return;
-    TSPoint start = ts_node_start_point(node);
-    TSPoint end = ts_node_end_point(node);
     if (start.row >= (uint32_t)E.numrows || end.row < start.row) return;
     for (uint32_t y = start.row > (uint32_t)E.syntaxPaintFirst ? start.row : (uint32_t)E.syntaxPaintFirst; y < (uint32_t)E.syntaxPaintEnd && y <= end.row; y++) {
         erow *row = &E.row[y];
@@ -1907,10 +2193,16 @@ static void editorSyntaxPaint(TSNode node, unsigned char hl) {
         uint32_t to = y == end.row ? end.column : size;
         if (from > size) from = size;
         if (to > size) to = size;
-        for (uint32_t x = from; x < to; x++) {
+        if (y == end.row && y != start.row && end.column == 0) continue;
+        if (E.syntaxLanguage == SYNTAX_MARKDOWN) editorMarkdownAddRun(row, from, to, hl);
+        else for (uint32_t x = from; x < to; x++) {
             if (hl > row->hl[x]) row->hl[x] = hl;
         }
     }
+}
+
+static void editorSyntaxPaint(TSNode node, unsigned char hl) {
+    editorSyntaxPaintRange(ts_node_start_point(node), ts_node_end_point(node), hl);
 }
 
 static void editorPaintNasmDirectiveAt(TSPoint point) {
@@ -1985,6 +2277,7 @@ static void editorSyntaxParse(void) {
 }
 
 static int editorSyntaxContext(void) {
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) return 0;
     editorSyntaxParse();
     if (E.cy >= E.numrows) return 0;
     erow *row = &E.row[E.cy];
@@ -2060,7 +2353,7 @@ static int editorSyntaxContext(void) {
 static void editorRainbowBrackets(void) {
     if (!E.syntaxBracketsDirty) return;
     E.syntaxBracketsDirty = 0; E.syntaxBracketCount = 0;
-    if (!E.syntaxTree) return;
+    if (!E.syntaxTree || E.syntaxLanguage == SYNTAX_MARKDOWN) return;
     TSQuery **bracketQuery = E.syntaxLanguage == SYNTAX_NASM ? &sharedNasmBracketQuery : &sharedBracketQuery;
     if (!*bracketQuery) {
         static const char query[] = "[\"(\" \")\" \"[\" \"]\" \"{\" \"}\"] @bracket";
@@ -2173,6 +2466,19 @@ static int editorFindBracketMate(int y, int x, TSPoint *mate) {
     if (y < 0 || y >= E.numrows || x < 0 || x >= E.row[y].size) return 0;
     char c = E.row[y].chars[x];
     if (!c || !strchr("()[]{}", c)) return 0;
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+        erow *row = &E.row[y];
+        char close = editorClosingBracket(c);
+        if (close && x + 1 < row->size && row->chars[x + 1] == close && !editorMarkdownEscaped(row, x)) {
+            *mate = (TSPoint){(uint32_t)y, (uint32_t)x + 1};
+            return 1;
+        }
+        if (x > 0 && editorClosingBracket(row->chars[x - 1]) == c && !editorMarkdownEscaped(row, x - 1)) {
+            *mate = (TSPoint){(uint32_t)y, (uint32_t)x - 1};
+            return 1;
+        }
+        return 0;
+    }
     if (E.parser) {
         editorSyntaxParse();
         editorRainbowBrackets();
@@ -2209,6 +2515,470 @@ static void editorSyntaxPaintRainbow(void) {
     }
 }
 
+static TSRange editorMarkdownRelativeRange(TSRange r, uint32_t byte, uint32_t row) {
+    r.start_byte -= byte; r.end_byte -= byte;
+    r.start_point.row -= row; r.end_point.row -= row;
+    return r;
+}
+
+static int editorMarkdownSource(TSRange first, uint32_t length, char *copy, const char *compare) {
+    TSPoint point = first.start_point;
+    uint32_t offset = 0;
+    while (offset < length) {
+        uint32_t n;
+        const char *data = editorSyntaxRead(activeBuffer, first.start_byte + offset, point, &n);
+        if (!n) return 0;
+        if (n > length - offset) n = length - offset;
+        if (compare && memcmp(data, compare + offset, n)) return 0;
+        if (copy) memcpy(copy + offset, data, n);
+        if (point.row >= (uint32_t)E.numrows) return 0;
+        if (point.column == (uint32_t)E.row[point.row].size) { point.row++; point.column = 0; }
+        else point.column += n;
+        offset += n;
+    }
+    return 1;
+}
+
+static markdownInlineCache *editorMarkdownCacheFindKind(const TSRange *ranges, uint32_t count, uint32_t length, int kind) {
+    markdownInlineCache **link = &E.mdInlineCache;
+    while (*link) {
+        markdownInlineCache *entry = *link;
+        int same = entry->kind == kind && entry->sourceLength == length && entry->rangeCount == count;
+        for (uint32_t i = 0; same && i < count; i++) {
+            TSRange a = editorMarkdownRelativeRange(ranges[i], ranges[0].start_byte, ranges[0].start_point.row);
+            TSRange b = entry->ranges[i];
+            same = a.start_byte == b.start_byte && a.end_byte == b.end_byte &&
+                a.start_point.row == b.start_point.row && a.start_point.column == b.start_point.column &&
+                a.end_point.row == b.end_point.row && a.end_point.column == b.end_point.column;
+        }
+        if (same && editorMarkdownSource(ranges[0], length, NULL, entry->source)) {
+            *link = entry->next;
+            entry->next = E.mdInlineCache;
+            E.mdInlineCache = entry;
+            return entry;
+        }
+        link = &entry->next;
+    }
+    return NULL;
+}
+
+static markdownInlineCache *editorMarkdownCacheFind(const TSRange *ranges, uint32_t count, uint32_t length) {
+    return editorMarkdownCacheFindKind(ranges, count, length, 0);
+}
+
+static void editorMarkdownCacheStore(markdownInlineCache *entry) {
+    entry->cost = sizeof(*entry) + entry->sourceLength + (size_t)entry->rangeCount * sizeof(*entry->ranges) + entry->spanCapacity * sizeof(*entry->spans);
+    if (entry->cost > MD_CACHE_MAX_BYTES) { editorMarkdownFreeCacheEntry(entry); return; }
+    while (E.mdCacheCount >= MD_CACHE_MAX_ENTRIES || E.mdCacheBytes > MD_CACHE_MAX_BYTES - entry->cost) {
+        markdownInlineCache **tail = &E.mdInlineCache;
+        while ((*tail)->next) tail = &(*tail)->next;
+        E.mdCacheBytes -= (*tail)->cost;
+        E.mdCacheCount--;
+        editorMarkdownFreeCacheEntry(*tail);
+        *tail = NULL;
+    }
+    entry->next = E.mdInlineCache;
+    E.mdInlineCache = entry;
+    E.mdCacheBytes += entry->cost;
+    E.mdCacheCount++;
+}
+
+static void editorMarkdownReplay(const markdownInlineCache *entry, uint32_t row) {
+    for (size_t i = 0; i < entry->spanCount; i++) {
+        markdownSpan span = entry->spans[i];
+        span.start.row += row; span.end.row += row;
+        editorSyntaxPaintRange(span.start, span.end, span.hl);
+    }
+}
+
+static int editorMarkdownPointBefore(TSPoint a, TSPoint b) {
+    return a.row < b.row || (a.row == b.row && a.column < b.column);
+}
+
+static int editorMarkdownInsideCode(TSPoint start, TSPoint end, TSPoint at) {
+    return editorMarkdownPointBefore(start, at) && editorMarkdownPointBefore(at, end);
+}
+
+static int editorMarkdownRemember(markdownInlineCache **slot, TSPoint start, TSPoint end, unsigned char hl, uint32_t base) {
+    markdownInlineCache *entry = *slot;
+    if (!entry) return 0;
+    if (entry->spanCount >= MD_CACHE_MAX_SPANS) {
+        editorMarkdownFreeCacheEntry(entry); *slot = NULL; return 0;
+    }
+    if (entry->spanCount == entry->spanCapacity) {
+        entry->spanCapacity = editorGrowCapacity(entry->spanCapacity, entry->spanCount + 1);
+        entry->spans = xrealloc(entry->spans, entry->spanCapacity * sizeof(*entry->spans));
+    }
+    start.row -= base; end.row -= base;
+    entry->spans[entry->spanCount++] = (markdownSpan){start, end, hl};
+    return 1;
+}
+
+static void editorMarkdownInlineHide(TSPoint a, TSPoint b, const TSRange *ranges, uint32_t used,
+                                     markdownInlineCache **entry, int paint) {
+    if (!editorMarkdownPointBefore(a, b)) return;
+    for (uint32_t j = 0; j < used; j++) {
+        TSPoint from = editorMarkdownPointBefore(a, ranges[j].start_point) ? ranges[j].start_point : a;
+        TSPoint to = editorMarkdownPointBefore(ranges[j].end_point, b) ? ranges[j].end_point : b;
+        if (!editorMarkdownPointBefore(from, to)) continue;
+        if (paint) editorSyntaxPaintRange(from, to, MD_HIDE);
+        editorMarkdownRemember(entry, from, to, MD_HIDE, ranges[0].start_point.row);
+    }
+}
+
+static void editorMarkdownInlineDecorate(TSNode node, const TSRange *ranges, uint32_t used,
+                                         markdownInlineCache **entry, int paint) {
+    const char *type = ts_node_type(node);
+    if (!strcmp(type, "emphasis_delimiter") || !strcmp(type, "code_span_delimiter")) {
+        TSNode parent = ts_node_parent(node);
+        const char *kind = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+        if (strcmp(kind, "emphasis") && strcmp(kind, "strong_emphasis") && strcmp(kind, "strikethrough") && strcmp(kind, "code_span")) return;
+        editorMarkdownInlineHide(ts_node_start_point(node), ts_node_end_point(node), ranges, used, entry, paint);
+    } else if (!strcmp(type, "link_text")) {
+        TSNode parent = ts_node_parent(node);
+        if (ts_node_is_null(parent) || strcmp(ts_node_type(parent), "inline_link") || ts_node_has_error(parent)) return;
+        TSPoint a = ts_node_start_point(node), b = ts_node_end_point(node);
+        TSPoint first = ts_node_start_point(parent), last = ts_node_end_point(parent);
+        if (editorMarkdownPointBefore(a, b)) {
+            editorMarkdownInlineHide(first, a, ranges, used, entry, paint);
+            editorMarkdownInlineHide(b, last, ranges, used, entry, paint);
+        }
+    }
+}
+
+static int editorProcessMarkdownInline(TSNode node, const TSPoint *probe) {
+    uint32_t count = ts_node_named_child_count(node);
+    uint32_t first = ts_node_start_byte(node), last = ts_node_end_byte(node);
+    TSPoint start = ts_node_start_point(node), end = ts_node_end_point(node);
+    if (first >= last) return 0;
+    if (probe && last - first > MD_CACHE_MAX_SOURCE) return 1;
+    TSRange single, *ranges = &single;
+    if (count) ranges = xmalloc(((size_t)count + 1) * sizeof(*ranges));
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        uint32_t at = ts_node_start_byte(child), after = ts_node_end_byte(child);
+        if (at > first) ranges[used++] = (TSRange){start, ts_node_start_point(child), first, at};
+        if (after > first) { first = after; start = ts_node_end_point(child); }
+    }
+    if (first < last) ranges[used++] = (TSRange){start, end, first, last};
+    if (!used) { if (ranges != &single) free(ranges); return 0; }
+    uint32_t length = ranges[used - 1].end_byte - ranges[0].start_byte;
+    int cacheable = length <= MD_CACHE_MAX_SOURCE && used <= 512;
+    markdownInlineCache *entry = cacheable ? editorMarkdownCacheFind(ranges, used, length) : NULL;
+    int literal = 0;
+    if (entry) {
+        if (probe) {
+            for (size_t i = 0; i < entry->spanCount; i++) {
+                markdownSpan span = entry->spans[i];
+                if (span.hl != HL_MD_CODE) continue;
+                span.start.row += ranges[0].start_point.row;
+                span.end.row += ranges[0].start_point.row;
+                if (editorMarkdownInsideCode(span.start, span.end, *probe)) { literal = 1; break; }
+            }
+        } else editorMarkdownReplay(entry, ranges[0].start_point.row);
+        if (ranges != &single) free(ranges);
+        return literal;
+    }
+    TSTree *tree = NULL;
+    if (ts_parser_set_included_ranges(sharedMarkdownInlineParser, ranges, used)) {
+        TSInput input = {.payload = activeBuffer, .read = editorSyntaxRead, .encoding = TSInputEncodingUTF8};
+        ts_parser_reset(sharedMarkdownInlineParser);
+        tree = ts_parser_parse(sharedMarkdownInlineParser, NULL, input);
+    }
+    if (!tree) { if (ranges != &single) free(ranges); return probe != NULL; }
+    if (cacheable) {
+        entry = xmalloc(sizeof(*entry)); *entry = (markdownInlineCache){0};
+        entry->sourceLength = length;
+        entry->rangeCount = used;
+        entry->source = xmalloc(length);
+        entry->ranges = xmalloc((size_t)used * sizeof(*ranges));
+        for (uint32_t i = 0; i < used; i++) entry->ranges[i] = editorMarkdownRelativeRange(ranges[i], ranges[0].start_byte, ranges[0].start_point.row);
+        if (!editorMarkdownSource(ranges[0], length, entry->source, NULL)) { editorMarkdownFreeCacheEntry(entry); entry = NULL; }
+    }
+    TSQueryCursor *cursor = sharedMarkdownInlineCursor;
+    if (entry || probe) ts_query_cursor_set_point_range(cursor, (TSPoint){0, 0}, (TSPoint){UINT32_MAX, UINT32_MAX});
+    else ts_query_cursor_set_point_range(cursor, (TSPoint){(uint32_t)E.syntaxPaintFirst, 0}, (TSPoint){(uint32_t)E.syntaxPaintEnd, 0});
+    ts_query_cursor_exec(cursor, sharedMarkdownInlineQuery, ts_tree_root_node(tree));
+    TSQueryMatch match;
+    while (ts_query_cursor_next_match(cursor, &match)) {
+        for (uint16_t i = 0; i < match.capture_count; i++) {
+            TSQueryCapture cap = match.captures[i];
+            uint32_t len = 0;
+            const char *name = ts_query_capture_name_for_id(sharedMarkdownInlineQuery, cap.index, &len);
+            unsigned char hl = editorSyntaxType(name, len);
+            if ((len == 10 && !memcmp(name, "md_conceal", 10)) || !strcmp(ts_node_type(cap.node), "link_text")) {
+                if (!probe || entry) editorMarkdownInlineDecorate(cap.node, ranges, used, &entry, !probe);
+            }
+            uint32_t a = ts_node_start_byte(cap.node), b = ts_node_end_byte(cap.node);
+            uint32_t lo = 0, hi = used;
+            while (lo < hi) {
+                uint32_t mid = lo + (hi - lo) / 2;
+                if (ranges[mid].end_byte <= a) lo = mid + 1; else hi = mid;
+            }
+            for (uint32_t j = lo; j < used && ranges[j].start_byte < b; j++) {
+                TSPoint from = a < ranges[j].start_byte ? ranges[j].start_point : ts_node_start_point(cap.node);
+                TSPoint to = b > ranges[j].end_byte ? ranges[j].end_point : ts_node_end_point(cap.node);
+                if (probe) {
+                    if (hl == HL_MD_CODE && editorMarkdownInsideCode(from, to, *probe)) literal = 1;
+                } else editorSyntaxPaintRange(from, to, hl);
+                if (hl != HL_NORMAL) editorMarkdownRemember(&entry, from, to, hl, ranges[0].start_point.row);
+            }
+        }
+    }
+    if (entry) editorMarkdownCacheStore(entry);
+    ts_tree_delete(tree);
+    if (ranges != &single) free(ranges);
+    return literal;
+}
+
+static int editorMarkdownFenceLanguage(TSNode node);
+
+static void editorMarkdownHeadingIcon(erow *row, uint32_t at, unsigned int level) {
+    if (level >= 1 && level <= 6 && at <= (uint32_t)row->size)
+        editorMarkdownAddRun(row, at, at, MD_HEADING_ICON | (level << 8));
+}
+
+static void editorMarkdownDecorateBlock(TSNode node) {
+    const char *type = ts_node_type(node);
+    TSPoint a = ts_node_start_point(node), b = ts_node_end_point(node);
+    if (a.row >= (uint32_t)E.numrows || a.row < (uint32_t)E.syntaxPaintFirst || a.row >= (uint32_t)E.syntaxPaintEnd) return;
+    erow *row = &E.row[a.row];
+    if (a.column > (uint32_t)row->size) return;
+    uint32_t end = b.row == a.row && b.column <= (uint32_t)row->size ? b.column : (uint32_t)row->size;
+    if (!strcmp(type, "atx_heading")) {
+        uint32_t x = a.column;
+        while (x < end && row->chars[x] == '#') x++;
+        unsigned int level = x - a.column;
+        if (level < 1 || level > 6) return;
+        while (x < end && (row->chars[x] == ' ' || row->chars[x] == '\t')) x++;
+        editorMarkdownAddRun(row, a.column, x, MD_HIDE);
+        editorMarkdownHeadingIcon(row, x, level);
+        editorMarkdownAddRun(row, a.column, end, MD_HEADING_1 + level - 1);
+        uint32_t tail = end;
+        while (tail > x && (row->chars[tail - 1] == ' ' || row->chars[tail - 1] == '\t')) tail--;
+        uint32_t hashes = tail;
+        while (hashes > x && row->chars[hashes - 1] == '#') hashes--;
+        if (hashes < tail && hashes > x && (row->chars[hashes - 1] == ' ' || row->chars[hashes - 1] == '\t')) {
+            while (hashes > x && (row->chars[hashes - 1] == ' ' || row->chars[hashes - 1] == '\t')) hashes--;
+            editorMarkdownAddRun(row, hashes, end, MD_HIDE);
+        }
+    } else if (!strcmp(type, "setext_heading")) {
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode child = ts_node_named_child(node, i);
+            const char *name = ts_node_type(child);
+            if (strcmp(name, "setext_h1_underline") && strcmp(name, "setext_h2_underline")) continue;
+            TSPoint at = ts_node_start_point(child), stop = ts_node_end_point(child);
+            unsigned char level = !strcmp(name, "setext_h1_underline") ? MD_HEADING_1 : MD_HEADING_1 + 1;
+            editorSyntaxPaintRange(a, at, level);
+            editorMarkdownHeadingIcon(row, a.column, level - MD_HEADING_1 + 1u);
+            editorSyntaxPaintRange(at, stop, MD_RULE);
+        }
+    } else if (!strcmp(type, "list_marker_minus") || !strcmp(type, "list_marker_star") || !strcmp(type, "list_marker_plus")) {
+        if (a.column < end) editorMarkdownAddRun(row, a.column, a.column + 1, MD_BULLET);
+    } else if (!strcmp(type, "task_list_marker_checked") || !strcmp(type, "task_list_marker_unchecked")) {
+        if (end >= a.column + 3) editorMarkdownAddRun(row, a.column, a.column + 3, !strcmp(type, "task_list_marker_checked") ? MD_CHECK : MD_UNCHECK);
+    } else if (!strcmp(type, "block_quote_marker")) {
+        if (a.column < end && row->chars[a.column] == '>') editorMarkdownAddRun(row, a.column, a.column + 1, MD_QUOTE_BAR);
+    } else if (!strcmp(type, "thematic_break")) {
+        editorMarkdownAddRun(row, a.column, end, MD_RULE);
+    } else if (!strcmp(type, "fenced_code_block_delimiter")) {
+        editorMarkdownAddRun(row, a.column, end, MD_FENCE_BAR);
+        editorMarkdownAddRun(row, a.column, end, MD_CODE_BG);
+    }
+}
+
+static void editorMarkdownInject(TSNode node) {
+    TSNode parent = ts_node_parent(node);
+    int lang = 0;
+    uint32_t count = ts_node_named_child_count(parent);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(parent, i);
+        if (!strcmp(ts_node_type(child), "info_string")) { lang = editorMarkdownFenceLanguage(child); break; }
+    }
+    TSPoint start = ts_node_start_point(node), end = ts_node_end_point(node);
+    editorSyntaxPaintRange(start, end, MD_CODE_BG);
+    if (!lang) return;
+    uint32_t first = ts_node_start_byte(node), last = ts_node_end_byte(node);
+    if (last <= first || last - first > MD_CACHE_MAX_SOURCE) return;
+    count = ts_node_named_child_count(node);
+    if (count > 512) return;
+    TSRange ranges[513];
+    uint32_t used = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        uint32_t at = ts_node_start_byte(child), after = ts_node_end_byte(child);
+        if (at > first) ranges[used++] = (TSRange){start, ts_node_start_point(child), first, at};
+        if (after > first) { first = after; start = ts_node_end_point(child); }
+    }
+    if (first < last) ranges[used++] = (TSRange){start, end, first, last};
+    if (!used) return;
+    uint32_t length = ranges[used - 1].end_byte - ranges[0].start_byte;
+    markdownInlineCache *entry = editorMarkdownCacheFindKind(ranges, used, length, lang);
+    if (entry) { editorMarkdownReplay(entry, ranges[0].start_point.row); return; }
+    TSParser **parser = &sharedMarkdownCodeParsers[lang - 1];
+    TSQuery **query = lang == 1 ? &sharedCQuery : &sharedNasmQuery;
+    const TSLanguage *language = lang == 1 ? tree_sitter_c() : tree_sitter_nasm();
+    if (!*parser) {
+        *parser = ts_parser_new();
+        if (!*parser || !ts_parser_set_language(*parser, language)) {
+            if (*parser) ts_parser_delete(*parser);
+            *parser = NULL; return;
+        }
+    }
+    if (!*query) {
+        uint32_t offset = 0; TSQueryError error = TSQueryErrorNone;
+        const char *text = lang == 1 ? cHighlightQuery : nasmHighlightQuery;
+        *query = ts_query_new(language, text, (uint32_t)strlen(text), &offset, &error);
+    }
+    if (!sharedMarkdownCodeCursor) sharedMarkdownCodeCursor = ts_query_cursor_new();
+    if (!*query || !sharedMarkdownCodeCursor || !ts_parser_set_included_ranges(*parser, ranges, used)) return;
+    TSInput input = {.payload = activeBuffer, .read = editorSyntaxRead, .encoding = TSInputEncodingUTF8};
+    ts_parser_reset(*parser);
+    TSTree *tree = ts_parser_parse(*parser, NULL, input);
+    if (!tree) return;
+    if (length <= MD_CACHE_MAX_SOURCE) {
+        entry = xmalloc(sizeof(*entry)); *entry = (markdownInlineCache){0};
+        entry->kind = lang; entry->sourceLength = length; entry->rangeCount = used;
+        entry->source = xmalloc(length); entry->ranges = xmalloc((size_t)used * sizeof(*ranges));
+        for (uint32_t i = 0; i < used; i++) entry->ranges[i] = editorMarkdownRelativeRange(ranges[i], ranges[0].start_byte, ranges[0].start_point.row);
+        if (!editorMarkdownSource(ranges[0], length, entry->source, NULL)) { editorMarkdownFreeCacheEntry(entry); entry = NULL; }
+    }
+    for (uint32_t i = 0; i < used; i++) {
+        editorSyntaxPaintRange(ranges[i].start_point, ranges[i].end_point, MD_INJECT_BASE);
+        editorMarkdownRemember(&entry, ranges[i].start_point, ranges[i].end_point, MD_INJECT_BASE, ranges[0].start_point.row);
+    }
+    TSQueryCursor *cursor = sharedMarkdownCodeCursor;
+    ts_query_cursor_set_point_range(cursor, (TSPoint){0, 0}, (TSPoint){UINT32_MAX, UINT32_MAX});
+    ts_query_cursor_exec(cursor, *query, ts_tree_root_node(tree));
+    TSQueryMatch match;
+    while (ts_query_cursor_next_match(cursor, &match)) {
+        for (uint16_t i = 0; i < match.capture_count; i++) {
+            TSQueryCapture cap = match.captures[i];
+            uint32_t n = 0;
+            const char *name = ts_query_capture_name_for_id(*query, cap.index, &n);
+            unsigned char color = editorSyntaxType(name, n);
+            TSPoint a = ts_node_start_point(cap.node), b = ts_node_end_point(cap.node);
+            if (lang == 2 && n == 9 && !memcmp(name, "directive", 9) && a.row < (uint32_t)E.numrows) {
+                erow *row = &E.row[a.row]; uint32_t x = a.column;
+                while (x < (uint32_t)row->size && (row->chars[x] == ' ' || row->chars[x] == '\t' || row->chars[x] == '[')) x++;
+                a.column = x; color = x < (uint32_t)row->size && row->chars[x] == '%' ? HL_PREPROCESSOR : HL_KEYWORD;
+                while (x < (uint32_t)row->size && (isalnum((unsigned char)row->chars[x]) || row->chars[x] == '%' || row->chars[x] == '_')) x++;
+                b = (TSPoint){a.row, x};
+            }
+            if (!color) continue;
+            for (uint32_t j = 0; j < used; j++) {
+                TSPoint from = editorMarkdownPointBefore(a, ranges[j].start_point) ? ranges[j].start_point : a;
+                TSPoint to = editorMarkdownPointBefore(ranges[j].end_point, b) ? ranges[j].end_point : b;
+                if (!editorMarkdownPointBefore(from, to)) continue;
+                unsigned char hl = (unsigned char)(MD_INJECT_BASE + color);
+                editorSyntaxPaintRange(from, to, hl);
+                editorMarkdownRemember(&entry, from, to, hl, ranges[0].start_point.row);
+            }
+        }
+    }
+    if (entry) editorMarkdownCacheStore(entry);
+    ts_tree_delete(tree);
+}
+
+#define MD_TABLE_COLS 32
+#define MD_TABLE_ROWS 512
+
+typedef struct markdownTableCell { int from, to; } markdownTableCell;
+
+static int editorMarkdownTableCells(erow *row, markdownTableCell cells[MD_TABLE_COLS], int *begin) {
+    int a = 0, b = row->size, count = 0;
+    if (b > 4096 || memchr(row->chars, '\t', (size_t)b)) return 0;
+    while (a < b && row->chars[a] == ' ') a++;
+    *begin = a;
+    while (b > a && row->chars[b - 1] == ' ') b--;
+    if (a < b && row->chars[a] == '|') a++;
+    if (b > a && row->chars[b - 1] == '|' && !editorMarkdownEscaped(row, b - 1)) b--;
+    for (int x = a; x <= b; x++) {
+        if (x < b && (row->chars[x] != '|' || editorMarkdownEscaped(row, x))) continue;
+        if (count == MD_TABLE_COLS) return 0;
+        int l = a, r = x;
+        while (l < r && row->chars[l] == ' ') l++;
+        while (r > l && row->chars[r - 1] == ' ') r--;
+        cells[count++] = (markdownTableCell){l, r}; a = x + 1;
+    }
+    return count;
+}
+
+static int editorMarkdownTableWidth(erow *row, markdownTableCell cell, int concealed) {
+    int width = editorRowCxToRx(row, cell.to) - editorRowCxToRx(row, cell.from);
+    if (concealed && row->mdPaint) {
+        markdownRowPaint *paint = row->mdPaint;
+        for (size_t i = 0; i < paint->layoutCount; i++) {
+            markdownRun run = paint->layout[i];
+            if (run.hl != MD_HIDE || run.from >= (uint32_t)cell.to || run.to <= (uint32_t)cell.from) continue;
+            int a = run.from > (uint32_t)cell.from ? (int)run.from : cell.from;
+            int b = run.to < (uint32_t)cell.to ? (int)run.to : cell.to;
+            width -= editorRowCxToRx(row, b) - editorRowCxToRx(row, a);
+        }
+    }
+    return width < 0 ? 0 : width;
+}
+
+static void editorMarkdownTable(int first, int end) {
+    if (first < 0 || end > E.numrows || end - first < 2 || end - first > MD_TABLE_ROWS) return;
+    markdownTableCell cells[MD_TABLE_COLS];
+    int width[MD_TABLE_COLS] = {0}, alignment[MD_TABLE_COLS] = {0}, begin;
+    int count = editorMarkdownTableCells(&E.row[first], cells, &begin);
+    if (!count) return;
+    size_t bytes = 0;
+    for (int y = first; y < end; y++) {
+        erow *row = &E.row[y]; bytes += (size_t)row->size;
+        if (bytes > 128u * 1024u || editorMarkdownTableCells(row, cells, &begin) != count) return;
+        for (int i = 0; i < count; i++) {
+            markdownTableCell c = cells[i];
+            if (y == first + 1) {
+                int a = c.from, b = c.to;
+                int left = a < b && row->chars[a] == ':', right = a < b && row->chars[b - 1] == ':';
+                a += left; b -= right;
+                if (a >= b) return;
+                for (int x = a; x < b; x++) if (row->chars[x] != '-') return;
+                alignment[i] = left && right ? 2 : right ? 1 : 0;
+            } else {
+                int w = editorMarkdownTableWidth(row, c, 0);
+                if (w > 240) return;
+                if (w > width[i]) width[i] = w;
+            }
+        }
+    }
+    for (int i = 0; i < count; i++) if (width[i] < 3) width[i] = 3;
+    for (int y = first > E.syntaxPaintFirst ? first : E.syntaxPaintFirst; y < end && y < E.syntaxPaintEnd; y++) {
+        erow *row = &E.row[y];
+        editorMarkdownTableCells(row, cells, &begin);
+        if (row->mdPaint) { editorMarkdownBuildLayout(row->mdPaint); row->mdPaint->layoutTemporary = 1; }
+        int padsL[MD_TABLE_COLS], padsR[MD_TABLE_COLS];
+        for (int i = 0; i < count; i++) {
+            int w = editorMarkdownTableWidth(row, cells[i], 1), pad = width[i] - w;
+            if (pad < 0) pad = 0;
+            padsL[i] = 1 + (alignment[i] == 1 ? pad : alignment[i] == 2 ? pad / 2 : 0);
+            padsR[i] = 1 + pad - (padsL[i] - 1);
+        }
+        if (y == first + 1) {
+            int at = begin;
+            for (int i = 0; i < count; i++) {
+                editorMarkdownAddRun(row, (uint32_t)at, (uint32_t)cells[i].from, MD_TABLE_CROSS);
+                editorMarkdownAddRun(row, (uint32_t)cells[i].from, (uint32_t)cells[i].to, MD_TABLE_LINE | ((uint32_t)(width[i] + 2) << 8));
+                at = cells[i].to;
+            }
+            editorMarkdownAddRun(row, (uint32_t)at, (uint32_t)row->size, MD_TABLE_CROSS);
+        } else {
+            int at = begin;
+            for (int i = 0; i < count; i++) {
+                int left = i ? padsR[i - 1] : 0, right = padsL[i];
+                editorMarkdownAddRun(row, (uint32_t)at, (uint32_t)cells[i].from, MD_TABLE_EDGE | ((uint32_t)left << 8) | ((uint32_t)right << 18));
+                at = cells[i].to;
+            }
+            editorMarkdownAddRun(row, (uint32_t)at, (uint32_t)row->size, MD_TABLE_EDGE | ((uint32_t)padsR[count - 1] << 8));
+        }
+    }
+}
+
 static void editorUpdateSyntax(void) {
     E.syntaxDirty = 0;
     if (!E.parser) return;
@@ -2223,13 +2993,17 @@ static void editorUpdateSyntax(void) {
     int cacheEnd = E.syntaxCacheEnd < E.numrows ? E.syntaxCacheEnd : E.numrows;
     for (int y = E.syntaxCacheFirst; y < cacheEnd; y++) {
         if (y >= E.syntaxPaintFirst && y < E.syntaxPaintEnd) continue;
-        free(E.row[y].hl); E.row[y].hl = NULL; E.row[y].hlCapacity = 0;
+        editorFreeRowHighlights(&E.row[y]);
     }
     E.syntaxCacheFirst = E.syntaxPaintFirst;
     E.syntaxCacheEnd = E.syntaxPaintEnd;
     editorRainbowBrackets();
     for (int y = E.syntaxPaintFirst; y < E.syntaxPaintEnd; y++) {
         erow *row = &E.row[y];
+        if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+            if (row->mdPaint) row->mdPaint->nextCount = 0;
+            continue;
+        }
         if (!row->size) continue;
         if ((size_t)row->size > row->hlCapacity) {
             row->hlCapacity = editorGrowCapacity(row->hlCapacity, (size_t)row->size);
@@ -2241,18 +3015,135 @@ static void editorUpdateSyntax(void) {
     if (!cursor || E.syntaxPaintFirst == E.syntaxPaintEnd) return;
     ts_query_cursor_set_point_range(cursor, (TSPoint){(uint32_t)E.syntaxPaintFirst, 0}, (TSPoint){(uint32_t)E.syntaxPaintEnd, 0});
     ts_query_cursor_exec(cursor, E.query, ts_tree_root_node(E.syntaxTree));
+    TSNode tables[64]; size_t tableCount = 0;
     TSQueryMatch match;
     while (ts_query_cursor_next_match(cursor, &match)) {
         for (uint16_t i = 0; i < match.capture_count; i++) {
             TSQueryCapture cap = match.captures[i];
             uint32_t nameLen = 0;
             const char *name = ts_query_capture_name_for_id(E.query, cap.index, &nameLen);
-            if (E.syntaxLanguage == SYNTAX_NASM && nameLen == 9 && !memcmp(name, "directive", 9))
+            if (E.syntaxLanguage == SYNTAX_MARKDOWN && nameLen == 9 && !memcmp(name, "md_inline", 9))
+                editorProcessMarkdownInline(cap.node, NULL);
+            else if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+                if (nameLen == 8 && !memcmp(name, "md_table", 8)) {
+                    if (tableCount < sizeof(tables) / sizeof(*tables)) tables[tableCount++] = cap.node;
+                } else {
+                    editorSyntaxPaint(cap.node, editorSyntaxType(name, nameLen));
+                    editorMarkdownDecorateBlock(cap.node);
+                    if (!strcmp(ts_node_type(cap.node), "code_fence_content")) editorMarkdownInject(cap.node);
+                    else if (!strcmp(ts_node_type(cap.node), "indented_code_block")) editorSyntaxPaint(cap.node, MD_CODE_BG);
+                }
+            }
+            else if (E.syntaxLanguage == SYNTAX_NASM && nameLen == 9 && !memcmp(name, "directive", 9))
                 editorPaintNasmDirective(cap.node);
             else editorSyntaxPaint(cap.node, editorSyntaxType(name, nameLen));
         }
     }
-    editorSyntaxPaintRainbow();
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+        for (size_t i = 0; i < tableCount; i++) {
+            TSPoint a = ts_node_start_point(tables[i]), b = ts_node_end_point(tables[i]);
+            if (a.column == 0 && !ts_node_has_error(tables[i])) editorMarkdownTable((int)a.row, (int)b.row + (b.column != 0));
+        }
+        for (int y = E.syntaxPaintFirst; y < E.syntaxPaintEnd; y++) editorMarkdownFinishRow(&E.row[y]);
+    } else editorSyntaxPaintRainbow();
+}
+
+static int editorMarkdownFenceLanguage(TSNode node) {
+    TSPoint p = ts_node_start_point(node), end = ts_node_end_point(node);
+    if (p.row >= (uint32_t)E.numrows) return 0;
+    erow *row = &E.row[p.row];
+    uint32_t limit = end.row == p.row && end.column < (uint32_t)row->size ? end.column : (uint32_t)row->size;
+    uint32_t first = p.column;
+    if (first > limit) return 0;
+    while (first < limit && (row->chars[first] == ' ' || row->chars[first] == '\t')) first++;
+    uint32_t last = first;
+    while (last < limit && row->chars[last] != ' ' && row->chars[last] != '\t') last++;
+    size_t n = last - first;
+    const char *s = row->chars + first;
+    if (n == 1 && (*s == 'c' || *s == 'C' || *s == 'h' || *s == 'H')) return 1;
+    if ((n == 3 && !strncasecmp(s, "asm", 3)) || (n == 4 && !strncasecmp(s, "nasm", 4))) return 2;
+    return 0;
+}
+
+static int editorMarkdownCodeContext(TSPoint start, int nasm) {
+    int context = 0;
+    size_t budget = 65536;
+    if (start.row > (uint32_t)E.cy || (uint32_t)E.cy - start.row > 256) return -1;
+    for (int y = (int)start.row; y <= E.cy; y++) {
+        erow *row = &E.row[y];
+        int first = y == (int)start.row ? (int)start.column : 0;
+        int end = y == E.cy ? E.cx : row->size;
+        if (first > end || end > row->size || (size_t)(end - first) > budget) return -1;
+        budget -= (size_t)(end - first);
+        for (int x = first; x < end; x++) {
+            char c = row->chars[x], next = x + 1 < end ? row->chars[x + 1] : 0;
+            if (context == 1) break;
+            if (context == 4) {
+                if (c == '*' && next == '/') { context = 0; x++; }
+                continue;
+            }
+            if (context) {
+                if ((!nasm || context == 5) && c == '\\' && next) { x++; continue; }
+                if (c == (context == 2 ? '"' : context == 3 ? '\'' : '`')) context = 0;
+                continue;
+            }
+            if (nasm && c == ';') context = 1;
+            else if (!nasm && c == '/' && next == '/') { context = 1; x++; }
+            else if (!nasm && c == '/' && next == '*') { context = 4; x++; }
+            else if (c == '"') context = 2;
+            else if (c == '\'') context = 3;
+            else if (nasm && c == '`') context = 5;
+        }
+        if (y != E.cy && context != 4 && (nasm || !end || row->chars[end - 1] != '\\')) context = 0;
+    }
+    return context == 4 ? 1 : context;
+}
+
+static int editorMarkdownPairContext(int *context, int *nasm) {
+    if (E.cy >= E.numrows) return 0;
+    erow *row = &E.row[E.cy];
+    TSPoint at = {(uint32_t)E.cy, (uint32_t)E.cx};
+    editorSyntaxParse();
+    if (E.syntaxTree) {
+        TSPoint first = at, end = at;
+        if (E.cx < row->size) end.column++;
+        else if (first.column) first.column--;
+        TSNode node = ts_node_descendant_for_point_range(ts_tree_root_node(E.syntaxTree), first, end);
+        for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
+            const char *type = ts_node_type(node);
+            if (!strcmp(type, "indented_code_block")) return 2;
+            if ((!strcmp(type, "inline") || !strcmp(type, "pipe_table_cell")) &&
+                editorProcessMarkdownInline(node, &at)) return 2;
+            if (strcmp(type, "fenced_code_block")) continue;
+            int lang = 0;
+            TSNode content = {0};
+            uint32_t count = ts_node_named_child_count(node);
+            for (uint32_t i = 0; i < count; i++) {
+                TSNode child = ts_node_named_child(node, i);
+                const char *kind = ts_node_type(child);
+                if (!strcmp(kind, "info_string")) lang = editorMarkdownFenceLanguage(child);
+                else if (!strcmp(kind, "code_fence_content")) content = child;
+            }
+            if (!lang || ts_node_is_null(content)) return 2;
+            TSPoint start = ts_node_start_point(content), stop = ts_node_end_point(content);
+            if (editorMarkdownPointBefore(at, start) || !editorMarkdownPointBefore(at, stop)) return 2;
+            *nasm = lang == 2;
+            *context = editorMarkdownCodeContext(start, *nasm);
+            return *context < 0 ? 2 : 1;
+        }
+
+    }
+    int ticks = 0;
+    for (int x = 0; x < E.cx;) {
+        if (row->chars[x] == '\\' && !ticks && x + 1 < E.cx) { x += 2; continue; }
+        if (row->chars[x] != '`') { x++; continue; }
+        int first = x;
+        while (x < E.cx && row->chars[x] == '`') x++;
+        int n = x - first;
+        if (!ticks) ticks = n;
+        else if (ticks == n) ticks = 0;
+    }
+    return ticks ? 2 : 0;
 }
 
 static int editorLastRow(void) {
@@ -2333,23 +3224,208 @@ static void editorHexScroll(void) {
     if (row - E.hexTop >= height) E.hexTop = row - height + 1;
 }
 
+static int editorMarkdownRendered(erow *row, int y, int mode, int focus) {
+    return E.syntaxLanguage == SYNTAX_MARKDOWN && !E.mdSourceView && !E.syntaxLimited &&
+        !E.syntaxPaintDirty && row->mdPaint && row->mdPaint->size == row->size &&
+        (row->mdPaint->layoutCount || row->mdPaint->heading || row->mdPaint->codeBlock) &&
+        row->size <= 65536 && !((mode == MODE_INSERT || mode == MODE_SEARCH) && y == focus);
+}
+
+static int editorMarkdownOpWidth(markdownRun run) {
+    unsigned int kind = run.hl & 255u;
+    if (kind == MD_HIDE) return 0;
+    if (kind == MD_RULE) return G.screencols > 0 ? G.screencols : 1;
+    if (kind == MD_FENCE_BAR) return 3;
+    if (kind == MD_HEADING_ICON) return 2;
+    if (kind == MD_TABLE_EDGE) return 1 + (int)((run.hl >> 8) & 1023u) + (int)(run.hl >> 18);
+    if (kind == MD_TABLE_LINE || kind == MD_PADDING) return (int)(run.hl >> 8);
+    return 1;
+}
+
+typedef struct markdownDisplayUnit {
+    int from, to, rx, width, cp;
+    uint32_t op;
+} markdownDisplayUnit;
+
+typedef struct markdownIterator {
+    int x, rx;
+    size_t op;
+} markdownIterator;
+
+static int editorMarkdownNext(erow *row, markdownIterator *it, markdownDisplayUnit *unit) {
+    markdownRowPaint *paint = row->mdPaint;
+    while (it->op < paint->layoutCount && paint->layout[it->op].from < (uint32_t)it->x) it->op++;
+    *unit = (markdownDisplayUnit){.from = it->x, .rx = it->rx};
+    if (it->op < paint->layoutCount && paint->layout[it->op].from == (uint32_t)it->x) {
+        markdownRun run = paint->layout[it->op++];
+        if (run.to > (uint32_t)row->size) return 0;
+        unit->to = (int)run.to; unit->op = run.hl; unit->width = editorMarkdownOpWidth(run);
+    } else {
+        if (it->x >= row->size) return 0;
+        int n = utf8Unit(row->chars + it->x, row->size - it->x, it->rx, &unit->width, &unit->cp);
+        unit->to = it->x + n;
+    }
+    it->x = unit->to; it->rx += unit->width;
+    return 1;
+}
+
+static int editorMarkdownCxToRx(erow *row, int cx) {
+    markdownRowPaint *paint = row->mdPaint;
+    if (!paint->layoutCount) return editorRowCxToRx(row, cx);
+    if (row->simpleAscii) {
+        int x = 0, rx = 0;
+        for (size_t i = 0; i < paint->layoutCount; i++) {
+            markdownRun run = paint->layout[i];
+            if ((int)run.from > cx) return rx + cx - x;
+            rx += (int)run.from - x;
+            if (cx < (int)run.to) return rx + ((run.hl & 255u) == MD_TABLE_EDGE ? (int)((run.hl >> 8) & 1023u) : 0);
+            rx += editorMarkdownOpWidth(run); x = (int)run.to;
+        }
+        return rx + cx - x;
+    }
+    markdownIterator it = {0}; markdownDisplayUnit u;
+    while (editorMarkdownNext(row, &it, &u)) {
+        if (cx < u.to) {
+            if ((u.op & 255u) == MD_TABLE_EDGE) return u.rx + (int)((u.op >> 8) & 1023u);
+            return u.rx;
+        }
+    }
+    return it.rx;
+}
+
+static int editorMarkdownRxToCx(erow *row, int rx) {
+    markdownRowPaint *paint = row->mdPaint;
+    if (!paint->layoutCount) return editorRowRxToCx(row, rx);
+    if (row->simpleAscii) {
+        int x = 0, col = 0;
+        for (size_t i = 0; i < paint->layoutCount; i++) {
+            markdownRun run = paint->layout[i];
+            int plain = (int)run.from - x;
+            if (rx < col + plain) return x + rx - col;
+            col += plain;
+            int width = editorMarkdownOpWidth(run);
+            if (width && rx < col + width) {
+                if (run.from == run.to && (int)run.from >= row->size && row->size) return row->size - 1;
+                return (int)run.from;
+            }
+            col += width; x = (int)run.to;
+        }
+        int remaining = rx - col;
+        return remaining > row->size - x ? row->size : x + remaining;
+    }
+    markdownIterator it = {0}; markdownDisplayUnit u;
+    while (editorMarkdownNext(row, &it, &u)) {
+        if (u.width && rx < u.rx + u.width) {
+            int x = u.from;
+            if (u.op && u.from == u.to && x >= row->size && row->size) x = editorRowPrevCx(row, row->size);
+            return x;
+        }
+    }
+    return row->size;
+}
+
+static int editorMarkdownVisibleCx(erow *row, int cx, int direction) {
+    if (!row->mdPaint->layoutCount) return cx;
+    if (row->simpleAscii) {
+        markdownRowPaint *paint = row->mdPaint;
+        int previous = -1, x = 0;
+        for (size_t i = 0; i < paint->layoutCount; i++) {
+            markdownRun run = paint->layout[i];
+            if ((int)run.from > x) {
+                if (cx < (int)run.from) return cx < x ? (direction < 0 && previous >= 0 ? previous : x) : cx;
+                previous = (int)run.from - 1;
+            }
+            if (editorMarkdownOpWidth(run) && run.from < run.to) {
+                if (cx < (int)run.to) return cx < (int)run.from && direction < 0 && previous >= 0 ? previous : (int)run.from;
+                previous = (int)run.from;
+            }
+            x = (int)run.to;
+        }
+        if (x < row->size) return cx < x ? (direction < 0 && previous >= 0 ? previous : x) : cx >= row->size ? row->size - 1 : cx;
+        return previous >= 0 ? previous : cx;
+    }
+    markdownIterator it = {0}; markdownDisplayUnit u;
+    int previous = -1, first = -1;
+    while (editorMarkdownNext(row, &it, &u)) {
+        if (!u.width || u.from == u.to) continue;
+        if (first < 0) first = u.from;
+        if (cx < u.from) return direction < 0 && previous >= 0 ? previous : u.from;
+        if (cx < u.to) return u.from;
+        previous = u.from;
+    }
+    return previous >= 0 ? previous : first >= 0 ? first : cx;
+}
+
+static int editorViewCxToRx(int y, int cx) {
+    if (y < 0 || y >= E.numrows) return 0;
+    erow *row = &E.row[y];
+    return editorMarkdownRendered(row, y, E.mode, E.cy) ? editorMarkdownCxToRx(row, cx) : editorRowCxToRx(row, cx);
+}
+
+static int editorViewRxToCx(int y, int rx, int mode, int focus) {
+    if (y < 0 || y >= E.numrows) return 0;
+    erow *row = &E.row[y];
+    return editorMarkdownRendered(row, y, mode, focus) ? editorMarkdownRxToCx(row, rx) : editorRowRxToCx(row, rx);
+}
+
+static int editorMarkdownStep(int key) {
+    if (E.mode != MODE_NORMAL || E.cy >= E.numrows || (key != ARROW_LEFT && key != ARROW_RIGHT)) return 0;
+    erow *row = &E.row[E.cy];
+    if (!editorMarkdownRendered(row, E.cy, E.mode, E.cy) || !row->mdPaint->layoutCount) return 0;
+    if (row->simpleAscii) {
+        int old = E.cx;
+        int target = key == ARROW_RIGHT ? old + 1 : old - 1;
+        if (key == ARROW_RIGHT) {
+            markdownRowPaint *paint = row->mdPaint;
+            for (size_t i = 0; i < paint->layoutCount; i++) {
+                markdownRun run = paint->layout[i];
+                if ((int)run.from <= old && old < (int)run.to) { target = (int)run.to; break; }
+            }
+        }
+        int next = editorMarkdownVisibleCx(row, target < 0 ? 0 : target, key == ARROW_RIGHT ? 1 : -1);
+        if (key == ARROW_RIGHT && next > old && next < row->size) E.cx = next;
+        else if (key == ARROW_LEFT && next < old) E.cx = next;
+        else if (key == ARROW_RIGHT && row->eol != EOL_NONE) { E.cy++; E.cx = 0; }
+        else if (key == ARROW_LEFT && E.cy > 0) { E.cy--; E.cx = E.row[E.cy].size; }
+        return 1;
+    }
+    markdownIterator it = {0}; markdownDisplayUnit u;
+    int previous = -1;
+    while (editorMarkdownNext(row, &it, &u)) {
+        if (!u.width || u.from == u.to) continue;
+        if (key == ARROW_RIGHT && u.from > E.cx) { E.cx = u.from; return 1; }
+        if (key == ARROW_LEFT && u.to > E.cx) {
+            if (previous >= 0) { E.cx = previous; return 1; }
+            if (E.cy > 0) { E.cy--; E.cx = E.row[E.cy].size; }
+            return 1;
+        }
+        previous = u.from;
+    }
+    if (key == ARROW_RIGHT && row->eol != EOL_NONE) { E.cy++; E.cx = 0; }
+    else if (key == ARROW_LEFT && previous >= 0) E.cx = previous;
+    else if (key == ARROW_LEFT && E.cy > 0) { E.cy--; E.cx = E.row[E.cy].size; }
+    return 1;
+}
+
 static void editorClampNormalCursor(void) {
     if (E.hexView || E.mode != MODE_NORMAL || E.cy >= E.numrows) return;
     erow *row = &E.row[E.cy];
     if (row->size > 0 && E.cx >= row->size) E.cx = editorRowPrevCx(row, row->size);
+    if (editorMarkdownRendered(row, E.cy, E.mode, E.cy)) E.cx = editorMarkdownVisibleCx(row, E.cx, 1);
 }
 
 static void editorScroll(void) {
     if (E.hexView) { editorHexScroll(); return; }
     editorClampNormalCursor();
     E.rx = 0;
-    if (E.cy < E.numrows) E.rx = editorRowCxToRx(&E.row[E.cy], E.cx);
+    if (E.cy < E.numrows) E.rx = editorViewCxToRx(E.cy, E.cx);
 
     int last = editorLastRow();
     int maxoff = last >= G.screenrows - 1 ? last - (G.screenrows - 1) : 0;
     if (E.rowoff > maxoff) E.rowoff = maxoff;
     if (E.cy < E.rowoff) E.rowoff = E.cy;
     if (E.cy - E.rowoff >= G.screenrows) E.rowoff = E.cy - G.screenrows + 1;
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN && !E.mdSourceView && E.mode == MODE_NORMAL && E.syntaxPaintDirty) return;
     if (E.rx < E.coloff) E.coloff = E.rx;
     if (E.rx - E.coloff >= G.screencols) E.coloff = E.rx - G.screencols + 1;
     if (E.cy < E.numrows && E.cx < E.row[E.cy].size) {
@@ -2406,7 +3482,7 @@ static int editorGuideBlock(TSNode node) {
 
 static indentScope editorGuideFind(void) {
     indentScope result = {0};
-    if (!INDENT_GUIDES || !E.syntaxTree || E.cy < 0 || E.cy >= E.numrows) return result;
+    if (!INDENT_GUIDES || E.syntaxLanguage == SYNTAX_MARKDOWN || !E.syntaxTree || E.cy < 0 || E.cy >= E.numrows) return result;
     TSPoint at = {(uint32_t)E.cy, (uint32_t)E.cx};
     TSNode node = ts_node_descendant_for_point_range(ts_tree_root_node(E.syntaxTree), at, at);
     for (; !ts_node_is_null(node); node = ts_node_parent(node)) {
@@ -2545,8 +3621,102 @@ static int editorVisualChanged(visualRange a, visualRange b) {
     return a.active != b.active || (a.active && (a.firstY != b.firstY || a.firstX != b.firstX || a.lastY != b.lastY || a.lastX != b.lastX));
 }
 
+static const char *editorMarkdownHeadingColor(int level) {
+    static const char *colors[] = {MOCHA_RED, MOCHA_PEACH, MOCHA_YELLOW, MOCHA_GREEN, MOCHA_BLUE, MOCHA_MAUVE};
+    return level >= 1 && level <= 6 ? colors[level - 1] : MOCHA_TEXT;
+}
+
+static void editorMarkdownGlyph(abuf *ab, const char *glyph, const char *fallback) {
+    int width, cp;
+    utf8Unit(glyph, (int)strlen(glyph), 0, &width, &cp);
+    const char *s = width == 1 && utf8Width(cp) == 1 ? glyph : fallback;
+    abAppend(ab, s, strlen(s));
+}
+
+static void editorMarkdownDrawHeadingIcon(abuf *ab, unsigned int level) {
+    static const char *icons[] = {"\U000F026B", "\U000F026C", "\U000F026D", "\U000F026E", "\U000F026F", "\U000F0270"};
+    static const char *fallbacks[] = {"1", "2", "3", "4", "5", "6"};
+    if (level < 1 || level > 6) { abAppend(ab, "#", 1); return; }
+    if (NERD_MARKDOWN_ICONS) editorMarkdownGlyph(ab, icons[level - 1], fallbacks[level - 1]);
+    else abAppend(ab, fallbacks[level - 1], 1);
+}
+
+static void editorMarkdownDrawUnit(abuf *ab, markdownDisplayUnit u, int from, int to) {
+    unsigned int kind = u.op & 255u;
+    int left = kind == MD_TABLE_EDGE ? (int)((u.op >> 8) & 1023u) : 0;
+    for (int col = from; col < to; col++) {
+        int at = col - u.rx;
+        if (kind == MD_HEADING_ICON && at == 0) editorMarkdownDrawHeadingIcon(ab, u.op >> 8);
+        else if (kind == MD_TABLE_EDGE && at != left) abAppend(ab, " ", 1);
+        else if (kind == MD_TABLE_EDGE || kind == MD_QUOTE_BAR) editorMarkdownGlyph(ab, "│", "|");
+        else if (kind == MD_TABLE_CROSS) editorMarkdownGlyph(ab, "┼", "+");
+        else if (kind == MD_RULE || kind == MD_TABLE_LINE || kind == MD_FENCE_BAR) editorMarkdownGlyph(ab, "─", "-");
+        else if (kind == MD_BULLET) editorMarkdownGlyph(ab, "•", "*");
+        else if (kind == MD_CHECK) editorMarkdownGlyph(ab, "☑", "x");
+        else if (kind == MD_UNCHECK) editorMarkdownGlyph(ab, "☐", "o");
+        else abAppend(ab, " ", 1);
+    }
+}
+
+static void editorDrawMarkdownRow(abuf *ab, erow *row) {
+    markdownRowPaint *paint = row->mdPaint;
+    int y = (int)(row - E.row);
+    int selectedFirst, selectedEnd, selectedNewline;
+    int selected = editorVisualRow(editorVisualRange(), y, &selectedFirst, &selectedEnd, &selectedNewline);
+    const char *lineBG = y == E.cy ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;
+    const char *codeBG = y == E.cy ? MOCHA_FILE_INFO_BG : MOCHA_MANTLE_BG;
+    const char *oldBG = lineBG, *oldFG = MOCHA_TEXT;
+    int oldAttrs = 0, match = editorFindInRow(row, 0);
+    if (paint->codeBlock) {
+        abAppend(ab, codeBG, strlen(codeBG)); abAppend(ab, "\x1b[2K", 4); oldBG = codeBG;
+    }
+    markdownIterator it = {0}; markdownDisplayUnit u;
+    if (!paint->layoutCount && !E.searchLen && E.coloff > 0) {
+        it.x = editorRowRxToCx(row, E.coloff); it.rx = editorRowCxToRx(row, it.x);
+    }
+    while (editorMarkdownNext(row, &it, &u)) {
+        if (u.rx >= E.coloff + G.screencols) break;
+        if (!u.width || u.rx + u.width <= E.coloff) continue;
+        int left = u.rx > E.coloff ? u.rx : E.coloff;
+        int right = u.rx + u.width < E.coloff + G.screencols ? u.rx + u.width : E.coloff + G.screencols;
+        while (match >= 0 && match + E.searchLen <= u.from) match = editorFindInRow(row, match + E.searchLen);
+        int style = match >= 0 && match < u.to ? (E.matchY == y && E.matchX == match ? 2 : 1) : 0;
+        if (selected && u.from < selectedEnd && u.to > selectedFirst) style = 3;
+        unsigned char hl = row->hl && u.from < row->size ? row->hl[u.from] : HL_NORMAL;
+        int attrs = paint->attrs && u.from < row->size ? paint->attrs[u.from] : editorMarkdownAttributes(hl);
+        const char *fg = editorSyntaxToColor(hl);
+        const char *bg = paint->codeBlock || hl == HL_MD_CODE ? codeBG : lineBG;
+        if (paint->heading) { fg = editorMarkdownHeadingColor(paint->heading); attrs |= MD_BOLD; }
+        if (u.op) {
+            unsigned int kind = u.op & 255u;
+            fg = kind == MD_HEADING_ICON ? editorMarkdownHeadingColor((int)(u.op >> 8)) :
+                kind == MD_CHECK ? MOCHA_GREEN : kind == MD_UNCHECK ? MOCHA_YELLOW : kind == MD_BULLET ? MOCHA_BLUE : kind == MD_QUOTE_BAR ? MOCHA_TEAL : MOCHA_OVERLAY;
+            attrs = 0;
+        }
+        if (style) { bg = style == 3 ? MOCHA_VISUAL_BG : style == 2 ? MOCHA_CURRENT_MATCH_BG : MOCHA_SEARCH_BG; fg = style == 3 ? MOCHA_TEXT : MOCHA_DARK; attrs = 0; }
+        if (bg != oldBG && strcmp(bg, oldBG)) { abAppend(ab, bg, strlen(bg)); oldBG = bg; }
+        if (fg != oldFG && strcmp(fg, oldFG)) { abAppend(ab, fg, strlen(fg)); oldFG = fg; }
+        if (attrs != oldAttrs) {
+            if (oldAttrs) abAppend(ab, "\x1b[22;23;24;29m", sizeof("\x1b[22;23;24;29m") - 1);
+            if (attrs & MD_BOLD) abAppend(ab, "\x1b[1m", 4);
+            if (attrs & MD_ITALIC) abAppend(ab, "\x1b[3m", 4);
+            if (attrs & MD_UNDERLINE) abAppend(ab, "\x1b[4m", 4);
+            if (attrs & MD_STRIKE) abAppend(ab, "\x1b[9m", 4);
+            oldAttrs = attrs;
+        }
+        if (u.op) editorMarkdownDrawUnit(ab, u, left, right);
+        else if (u.cp == '\t' || left != u.rx || right != u.rx + u.width) editorDrawSpaces(ab, right - left);
+        else if (utf8Width(u.cp) < 0) abAppend(ab, "?", 1);
+        else { if (!utf8Width(u.cp)) abAppend(ab, "?", 1); abAppend(ab, row->chars + u.from, (size_t)(u.to - u.from)); }
+    }
+    if (selectedNewline && it.rx >= E.coloff && it.rx - E.coloff < G.screencols) abAppend(ab, MOCHA_VISUAL_BG " ", sizeof(MOCHA_VISUAL_BG " ") - 1);
+    if (oldAttrs) abAppend(ab, "\x1b[22;23;24;29m", sizeof("\x1b[22;23;24;29m") - 1);
+    abAppend(ab, lineBG, strlen(lineBG)); abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
+}
+
 static void editorDrawRow(abuf *ab, erow *row) {
     int fileY = (int)(row - E.row);
+    if (editorMarkdownRendered(row, fileY, E.mode, E.cy)) { editorDrawMarkdownRow(ab, row); return; }
     int guideVisible = INDENT_GUIDES && editorGuideOnRow(&E.guide, fileY) && E.guide.column >= E.coloff && E.guide.column - E.coloff < G.screencols;
     int indent = guideVisible ? editorIndentWidth(row) : 0;
     int selectedFirst, selectedEnd, selectedNewline;
@@ -2562,7 +3732,7 @@ static void editorDrawRow(abuf *ab, erow *row) {
     int rx = 0;
     unsigned char current = HL_NORMAL;
     int match = editorFindInRow(row, 0);
-    int searchStyle = 0;
+    int searchStyle = 0, markdownStyle = 0;
     const char *lineBG = E.cy < E.numrows && row == &E.row[E.cy] ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;
     int start = row->simpleAscii && !E.searchLen ? (E.coloff < row->size ? E.coloff : row->size) : 0;
     rx = start;
@@ -2594,6 +3764,17 @@ static void editorDrawRow(abuf *ab, erow *row) {
                 const char *color = style == 3 ? MOCHA_TEXT : style ? MOCHA_DARK : editorSyntaxToColor(hl);
                 abAppend(ab, color, strlen(color));
             }
+            if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+                int nextStyle = style ? 0 : row->mdPaint && row->mdPaint->attrs ? row->mdPaint->attrs[j] : editorMarkdownAttributes(hl);
+                if (nextStyle != markdownStyle) {
+                    if (markdownStyle) abAppend(ab, "\x1b[22;23;24;29m", sizeof("\x1b[22;23;24;29m") - 1);
+                    if (nextStyle & MD_BOLD) abAppend(ab, "\x1b[1m", 4);
+                    if (nextStyle & MD_ITALIC) abAppend(ab, "\x1b[3m", 4);
+                    if (nextStyle & MD_UNDERLINE) abAppend(ab, "\x1b[4m", 4);
+                    if (nextStyle & MD_STRIKE) abAppend(ab, "\x1b[9m", 4);
+                    markdownStyle = nextStyle;
+                }
+            }
             searchStyle = style;
             current = hl;
             if (left >= 0 && right <= G.screencols) {
@@ -2617,6 +3798,7 @@ static void editorDrawRow(abuf *ab, erow *row) {
         rx += width;
         j += n;
     }
+    if (markdownStyle) abAppend(ab, "\x1b[22;23;24;29m", sizeof("\x1b[22;23;24;29m") - 1);
     if (selectedNewline && rx >= E.coloff && rx - E.coloff < G.screencols) {
         abAppend(ab, MOCHA_VISUAL_BG MOCHA_TEXT " ", sizeof(MOCHA_VISUAL_BG MOCHA_TEXT " ") - 1);
         searchStyle = 3;
@@ -3124,7 +4306,7 @@ static const struct fileIcon *editorFileIcon(const char *name) {
         {"toml", "\uE6B2", MOCHA_PEACH},
         {"xml xsd xsl svg", "\uE619", MOCHA_PEACH},
         {"sql sqlite db", "\uE64D", MOCHA_TEAL},
-        {"md markdown mdx", "\uE73E", MOCHA_BLUE},
+        {"md markdown mdx mdown mkd", "\uE73E", MOCHA_BLUE},
         {"org", "\uE633", MOCHA_GREEN},
         {"tex sty cls", "\uE69B", MOCHA_TEAL},
         {"vim", "\uE62B", MOCHA_GREEN},
@@ -3197,7 +4379,7 @@ static void editorDrawStatusIconLabel(abuf *ab, const char *glyph, const char *l
 static void editorDrawStatusBar(struct abuf *ab) {
     char position[80];
     if (E.hexView) snprintf(position, sizeof(position), " 0x%zX/%zX ", E.hexPos, E.hexLen);
-    else snprintf(position, sizeof(position), " %d:%d ", E.cy + 1, E.rx + 1);
+    else snprintf(position, sizeof(position), " %d:%d ", E.cy + 1, E.cy < E.numrows ? editorRowCxToRx(&E.row[E.cy], E.cx) + 1 : 1);
     char encoding[32], fileSize[40], battery[24], power[32], clock[24];
     snprintf(encoding, sizeof(encoding), " %s ", E.hexView ? "HEX" : editorEncodingName());
     editorFormatFileSize(fileSize, sizeof(fileSize), E.hexView ? E.hexLen : E.textBytes);
@@ -3876,6 +5058,7 @@ static void editorRefreshScreen(void) {
     editorScroll();
     indentScope oldGuide = E.guide;
     editorUpdateSyntax();
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) editorScroll();
     editorGuideUpdate(textChanged || screenChanged, editorNowMs());
     int guideChanged = oldGuide.reveal != E.guide.reveal || oldGuide.first != E.guide.first || oldGuide.end != E.guide.end || oldGuide.column != E.guide.column || oldGuide.phase != E.guide.phase;
     if (textChanged && E.mode != MODE_SEARCH) E.matchY = E.matchX = -1;
@@ -3904,12 +5087,12 @@ static void editorRefreshScreen(void) {
     if (full) editorDrawRows(&ab, 0, G.screenrows);
     else {
         if (delta) editorDrawScroll(&ab, delta);
-        if (oldCy != E.cy || guideChanged || visualChanged) {
+        if (oldCy != E.cy || guideChanged || visualChanged || (modeChanged && E.syntaxLanguage == SYNTAX_MARKDOWN)) {
             int first = delta < 0 ? -delta : 0;
             int end = delta > 0 ? G.screenrows - delta : G.screenrows;
             for (int y = first; y < end; y++) {
                 int fileY = y + E.rowoff;
-                if ((oldCy != E.cy && (fileY == oldCy || fileY == E.cy)) || editorGuideRowChanged(&oldGuide, &E.guide, fileY) || (visualChanged && editorVisualRowChanged(oldVisual, visual, fileY))) editorDrawRows(&ab, y, y + 1);
+                if (((oldCy != E.cy || (modeChanged && E.syntaxLanguage == SYNTAX_MARKDOWN)) && (fileY == oldCy || fileY == E.cy)) || editorGuideRowChanged(&oldGuide, &E.guide, fileY) || (visualChanged && editorVisualRowChanged(oldVisual, visual, fileY))) editorDrawRows(&ab, y, y + 1);
             }
         }
     }
@@ -3947,6 +5130,8 @@ static void editorRefreshScreen(void) {
     oldColoff = E.coloff;
     oldCy = E.cy;
     oldRx = E.rx;
+    markdownDrawnBuffer = activeBuffer; markdownDrawnMode = E.mode; markdownDrawnFocus = E.cy;
+    markdownDrawnRowoff = E.rowoff; markdownDrawnColoff = E.coloff;
     oldRows = E.numrows;
     previousBytes = E.textBytes;
     oldDirty = E.dirty;
@@ -3974,8 +5159,10 @@ static void editorSetStatusMessage(const char *fmt, ...) {
 }
 
 static void editorMoveCursor(int key) {
+    if (editorMarkdownStep(key)) return;
     erow *row = E.cy < E.numrows ? &E.row[E.cy] : NULL;
     int target = row ? editorRowCxToRx(row, E.cx) : 0;
+    int displayTarget = editorViewCxToRx(E.cy, E.cx);
     switch (key) {
         case ARROW_LEFT:
             if (row && E.cx > 0) E.cx = editorRowPrevCx(row, E.cx);
@@ -3995,11 +5182,11 @@ static void editorMoveCursor(int key) {
             break;
         case ARROW_UP:
             if (E.cy > 0) E.cy--;
-            E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;
+            E.cx = E.mode == MODE_NORMAL || E.mode == MODE_VISUAL ? editorViewRxToCx(E.cy, displayTarget, E.mode, E.cy) : E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;
             break;
         case ARROW_DOWN:
             if (E.cy < E.numrows && (E.cy < E.numrows - 1 || E.row[E.cy].eol != EOL_NONE)) E.cy++;
-            E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;
+            E.cx = E.mode == MODE_NORMAL || E.mode == MODE_VISUAL ? editorViewRxToCx(E.cy, displayTarget, E.mode, E.cy) : E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;
             break;
     }
 }
@@ -4007,11 +5194,17 @@ static void editorMoveCursor(int key) {
 static void editorMouseClick(void) {
     if (G.mousey < 2 || G.mousey > G.screenrows + 1 || G.mousex < 1 || G.mousex > G.screencols) return;
     int last = editorLastRow();
+    int focus = E.cy, mode = E.mode, top = E.rowoff, left = E.coloff;
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN && markdownDrawnBuffer == activeBuffer && !E.syntaxPaintDirty) {
+        focus = markdownDrawnFocus; mode = markdownDrawnMode;
+        top = markdownDrawnRowoff; left = markdownDrawnColoff;
+        if (top > last) top = last;
+    }
     int y = G.mousey - 2;
-    E.cy = y > last - E.rowoff ? last : E.rowoff + y;
+    E.cy = y > last - top ? last : top + y;
     int x = G.mousex - 1;
-    int target = x > INT_MAX - E.coloff ? INT_MAX : E.coloff + x;
-    E.cx = E.cy < E.numrows ? editorRowRxToCx(&E.row[E.cy], target) : 0;
+    int target = x > INT_MAX - left ? INT_MAX : left + x;
+    E.cx = editorViewRxToCx(E.cy, target, mode, focus);
 }
 
 static void editorMouseScroll(int key) {
@@ -4779,6 +5972,12 @@ static void editorProcessKeypress(int ch) {
         E.mode = MODE_NORMAL;
         return;
     }
+    if (E.mode == MODE_NORMAL && ch == 's' && E.syntaxLanguage == SYNTAX_MARKDOWN) {
+        E.mdSourceView = !E.mdSourceView;
+        E.coloff = 0; screenChanged = 1;
+        editorSetStatusMessage(E.mdSourceView ? " Markdown: SOURCE" : " Markdown: RENDER");
+        return;
+    }
     if (E.mode == MODE_NORMAL && ch == 'v') {
         E.visualY = E.cy; E.visualX = E.cx;
         E.mode = MODE_VISUAL;
@@ -4855,6 +6054,7 @@ static void editorProcessKeypress(int ch) {
 }
 
 static void editorFreeBuffer(void) {
+    if (markdownDrawnBuffer == activeBuffer) markdownDrawnBuffer = NULL;
     editorFreeSyntax();
     for (int i = 0; i < E.numrows; i++) editorFreeRow(&E.row[i]);
     free(E.row); free(E.hexData); free(E.filename); free(E.canonicalPath);
@@ -4901,6 +6101,7 @@ static int editorReloadBuffer(void) {
         return -1;
     }
     E.hexUtf8Preview = target->hexUtf8Preview;
+    E.mdSourceView = target->mdSourceView;
     E.mode = target->mode == MODE_INSERT && !E.hexView ? MODE_INSERT : MODE_NORMAL;
     E.pendingPrefix = E.hexView == target->hexView && E.mode == MODE_NORMAL ? target->pendingPrefix : 0;
     E.whichKeyPage = E.pendingPrefix ? target->whichKeyPage : 0;
@@ -5117,6 +6318,18 @@ static void editorFreeAllBuffers(void) {
     if (sharedCQuery) ts_query_delete(sharedCQuery);
     if (sharedNasmBracketQuery) ts_query_delete(sharedNasmBracketQuery);
     if (sharedNasmQuery) ts_query_delete(sharedNasmQuery);
+    for (size_t i = 0; i < 2; i++) {
+        if (sharedMarkdownCodeParsers[i]) ts_parser_delete(sharedMarkdownCodeParsers[i]);
+        sharedMarkdownCodeParsers[i] = NULL;
+    }
+    if (sharedMarkdownCodeCursor) ts_query_cursor_delete(sharedMarkdownCodeCursor);
+    sharedMarkdownCodeCursor = NULL;
+    if (sharedMarkdownInlineCursor) ts_query_cursor_delete(sharedMarkdownInlineCursor);
+    if (sharedMarkdownInlineParser) ts_parser_delete(sharedMarkdownInlineParser);
+    if (sharedMarkdownInlineQuery) ts_query_delete(sharedMarkdownInlineQuery);
+    if (sharedMarkdownQuery) ts_query_delete(sharedMarkdownQuery);
+    sharedMarkdownInlineCursor = NULL; sharedMarkdownInlineParser = NULL;
+    sharedMarkdownQuery = sharedMarkdownInlineQuery = NULL;
     sharedNasmBracketQuery = sharedNasmQuery = NULL;
     sharedQueryCursor = NULL; sharedBracketQuery = sharedCQuery = NULL;
 }

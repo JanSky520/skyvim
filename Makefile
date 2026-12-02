@@ -1,5 +1,5 @@
 # SkyVim 构建配置 -------------------------------------------------------------
-# 首次执行 make 时自动下载 C 和 NASM grammar，之后直接复用本地源码。
+# 首次执行 make 时自动下载 C、NASM 和 Markdown grammar，之后直接复用本地源码。
 # 使用 macOS 或 Linux 的 GNU Make，无须安装 Tree-sitter CLI。
 
 # 编译器：默认使用 Clang，允许通过 make CC=gcc 或环境变量指定其他编译器。
@@ -23,6 +23,13 @@ NASM_GRAMMAR_URL := https://github.com/naclsn/tree-sitter-nasm.git
 NASM_GRAMMAR_VERSION ?= main
 NASM_GRAMMAR_DIR := grammars/tree-sitter-nasm
 NASM_PARSER_SRC := $(NASM_GRAMMAR_DIR)/src/parser.c
+MD_GRAMMAR_URL := https://github.com/tree-sitter-grammars/tree-sitter-markdown.git
+MD_GRAMMAR_VERSION := v0.5.1
+MD_GRAMMAR_DIR := grammars/tree-sitter-markdown
+MD_BLOCK_DIR := $(MD_GRAMMAR_DIR)/tree-sitter-markdown/src
+MD_INLINE_DIR := $(MD_GRAMMAR_DIR)/tree-sitter-markdown-inline/src
+MD_SOURCES := $(MD_BLOCK_DIR)/parser.c $(MD_BLOCK_DIR)/scanner.c $(MD_INLINE_DIR)/parser.c $(MD_INLINE_DIR)/scanner.c
+MD_OBJECTS := $(addprefix $(BUILD_DIR)/,markdown-parser.o markdown-scanner.o markdown-inline-parser.o markdown-inline-scanner.o)
 
 # 核心库通过 pkg-config 获取；使用延迟展开，执行 clean 时不查询依赖。
 TS_CFLAGS = $(shell $(PKG_CONFIG) --cflags tree-sitter)
@@ -34,7 +41,7 @@ PARSER_CFLAGS ?= -std=c11 -O2
 EDITOR_OBJ := $(BUILD_DIR)/$(notdir $(SOURCE:.c=.o))
 PARSER_OBJ := $(BUILD_DIR)/tree-sitter-c-parser.o
 NASM_PARSER_OBJ := $(BUILD_DIR)/tree-sitter-nasm-parser.o
-GRAMMAR_OBJECTS := $(PARSER_OBJ) $(NASM_PARSER_OBJ)
+GRAMMAR_OBJECTS := $(PARSER_OBJ) $(NASM_PARSER_OBJ) $(MD_OBJECTS)
 OBJECTS := $(EDITOR_OBJ) $(GRAMMAR_OBJECTS)
 CONFIG_STAMP := $(BUILD_DIR)/config.stamp
 
@@ -88,6 +95,37 @@ $(NASM_PARSER_SRC): | check-deps
 	test -f "$$tmp/src/parser.c"; \
 	mv "$$tmp" "$(NASM_GRAMMAR_DIR)"
 
+# 两套 Markdown 解析器来自同一仓库，通过单一下载目标避免并行下载冲突。
+$(MD_BLOCK_DIR)/parser.c: | check-deps
+	@mkdir -p "$(dir $(MD_GRAMMAR_DIR))"
+	@set -e; \
+	if [ -e "$(MD_GRAMMAR_DIR)" ]; then \
+	    echo 'Markdown grammar 目录不完整，请检查该目录。' >&2; exit 1; \
+	fi; \
+	tmp=$$(mktemp -d "$(MD_GRAMMAR_DIR).tmp.XXXXXX"); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	$(GIT) clone --depth 1 --branch "$(MD_GRAMMAR_VERSION)" --single-branch "$(MD_GRAMMAR_URL)" "$$tmp"; \
+	for dir in tree-sitter-markdown tree-sitter-markdown-inline; do \
+	    test -f "$$tmp/$$dir/src/parser.c" && test -f "$$tmp/$$dir/src/scanner.c" || exit 1; \
+	done; \
+	mv "$$tmp" "$(MD_GRAMMAR_DIR)"
+
+$(filter-out $(MD_BLOCK_DIR)/parser.c,$(MD_SOURCES)): | $(MD_BLOCK_DIR)/parser.c
+	@test -f "$@" || { echo 'Markdown grammar 缺少 $@，请检查目录。' >&2; exit 1; }
+
+$(BUILD_DIR)/markdown-parser.o: $(MD_BLOCK_DIR)/parser.c $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(MD_BLOCK_DIR)" -MMD -MP -c "$<" -o "$@"
+
+$(BUILD_DIR)/markdown-scanner.o: $(MD_BLOCK_DIR)/scanner.c $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(MD_BLOCK_DIR)" -MMD -MP -c "$<" -o "$@"
+
+$(BUILD_DIR)/markdown-inline-parser.o: $(MD_INLINE_DIR)/parser.c $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(MD_INLINE_DIR)" -MMD -MP -c "$<" -o "$@"
+
+$(BUILD_DIR)/markdown-inline-scanner.o: $(MD_INLINE_DIR)/scanner.c $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(PARSER_CFLAGS) -I"$(MD_INLINE_DIR)" -MMD -MP -c "$<" -o "$@"
+
 # 创建构建目录。
 $(BUILD_DIR):
 	@mkdir -p "$@"
@@ -121,9 +159,21 @@ $(BUILD_DIR)/syntax-smart-test: tests/syntax_smart.c skyvim.c $(GRAMMAR_OBJECTS)
 $(BUILD_DIR)/syntax-nasm-test: tests/syntax_nasm.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/syntax_nasm.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
 
-test-syntax: $(BUILD_DIR)/syntax-smart-test $(BUILD_DIR)/syntax-nasm-test
+$(BUILD_DIR)/syntax-markdown-test: tests/syntax_markdown.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/syntax_markdown.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+$(BUILD_DIR)/markdown-render-test: tests/markdown_render.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/markdown_render.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+$(BUILD_DIR)/markdown-optimization-test: tests/markdown_optimization.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/markdown_optimization.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+test-syntax: $(BUILD_DIR)/syntax-smart-test $(BUILD_DIR)/syntax-nasm-test $(BUILD_DIR)/syntax-markdown-test $(BUILD_DIR)/markdown-render-test $(BUILD_DIR)/markdown-optimization-test
 	./$(BUILD_DIR)/syntax-smart-test
 	./$(BUILD_DIR)/syntax-nasm-test
+	./$(BUILD_DIR)/syntax-markdown-test
+	./$(BUILD_DIR)/markdown-render-test
+	./$(BUILD_DIR)/markdown-optimization-test
 
 # 删除编译产物，但保留已经下载的 grammar，便于离线重新编译。
 clean:
@@ -131,7 +181,22 @@ clean:
 
 # 彻底清理：额外删除本地下载的 grammar，下次 make 时重新下载。
 distclean: clean
-	$(RM) -r "$(GRAMMAR_DIR)" "$(NASM_GRAMMAR_DIR)"
+	$(RM) -r "$(GRAMMAR_DIR)" "$(NASM_GRAMMAR_DIR)" "$(MD_GRAMMAR_DIR)"
 
 # 自动载入编译器生成的依赖文件；首次构建时这些文件不存在也不会报错。
 -include $(OBJECTS:.o=.d)
+
+.PHONY: test-performance benchmark
+$(BUILD_DIR)/performance-v2-test: tests/performance_v2.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/performance_v2.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+$(BUILD_DIR)/benchmark-v2: tests/benchmark_v2.c skyvim.c $(GRAMMAR_OBJECTS) $(CONFIG_STAMP) | $(BUILD_DIR) check-deps
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(TS_CFLAGS) $(LDFLAGS) tests/benchmark_v2.c $(GRAMMAR_OBJECTS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS) -o "$@"
+
+test-performance: $(TARGET) $(BUILD_DIR)/performance-v2-test
+	./$(BUILD_DIR)/performance-v2-test
+	python3 tests/performance_events.py
+	python3 tests/performance.py --check ./skyvim
+
+benchmark: $(BUILD_DIR)/benchmark-v2
+	./$(BUILD_DIR)/benchmark-v2
