@@ -28,6 +28,9 @@ TS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null)
 TS_LIBS ?= $(shell $(PKG_CONFIG) --libs tree-sitter 2>/dev/null || printf '%s' '-ltree-sitter')
 JPEG_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libjpeg 2>/dev/null)
 JPEG_LIBS ?= $(shell $(PKG_CONFIG) --libs libjpeg 2>/dev/null)
+TS_CFLAGS := $(TS_CFLAGS)
+TS_LIBS := $(TS_LIBS)
+JPEG_LIBS := $(JPEG_LIBS)
 ifneq ($(strip $(JPEG_LIBS)),)
   IMAGE_CPPFLAGS := -DSKYVIM_IMAGE_JPEG $(JPEG_CFLAGS)
 endif
@@ -76,41 +79,65 @@ GRAMMAR_OBJECTS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o md-parser.
 GRAMMAR_BUILD_FILES := $(GRAMMAR_OBJECTS) $(GRAMMAR_OBJECTS:.o=.d)
 ifeq ($(strip $(GRAMMAR_LIBS)),)
   GRAMMAR_OBJS := $(GRAMMAR_OBJECTS)
-  GRAMMAR_CONFIG_VALUE := sources $(C_SRC) $(NASM_SRC) $(MD_SRC) $(MD_INLINE_SRC)
+  GRAMMAR_CONFIG_VALUE := sources $(C_SRC) $(NASM_SRC) $(MD_SRC) $(MD_INLINE_SRC) $(CC) $(CPPFLAGS) $(TS_CFLAGS) $(GRAMMAR_CFLAGS)
 else
   GRAMMAR_OBJS :=
-  GRAMMAR_CONFIG_VALUE := libraries $(strip $(GRAMMAR_LIBS))
+  GRAMMAR_CONFIG_VALUE := libraries
 endif
+EDITOR_CONFIG := $(BUILD_DIR)/editor-config
 GRAMMAR_CONFIG := $(BUILD_DIR)/grammar-config
+LINK_CONFIG := $(BUILD_DIR)/link-config
+EDITOR_CONFIG_VALUE := $(CC) $(CPPFLAGS) $(TS_CFLAGS) $(IMAGE_CPPFLAGS) $(CFLAGS)
+LINK_LIBS := $(GRAMMAR_LIBS) $(TS_LIBS) $(JPEG_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
+LINK_CONFIG_VALUE := $(CC) $(LDFLAGS) $(LINK_LIBS)
+REGRESSION_SOURCE := tests/regression.c
 shell_quote = '$(subst ','"'"',$(1))'
+write_config = printf '%s\n' $(call shell_quote,$(1)) > "$@.tmp" && mv -f "$@.tmp" "$@"
 
-.PHONY: all deps check-deps clean install uninstall test test-fast help
+.PHONY: all deps check-deps check-tests clean install uninstall test test-fast help
 all: $(PROGRAM)
 
-# Old .d files can refer to parser sources that moved out of the build.
-# Ignore those dependencies on a configuration change and rebuild their objects.
+# Track changes to build options without rebuilding on an unchanged invocation.
+# Ignore old .d files when include paths or grammar sources may have moved.
+ifeq ($(shell cat "$(EDITOR_CONFIG)" 2>/dev/null),$(EDITOR_CONFIG_VALUE))
+  -include $(BUILD_DIR)/skyvim.d
+else
+  .PHONY: $(EDITOR_CONFIG)
+endif
 ifeq ($(shell cat "$(GRAMMAR_CONFIG)" 2>/dev/null),$(GRAMMAR_CONFIG_VALUE))
   -include $(GRAMMAR_OBJS:.o=.d)
 else
   .PHONY: $(GRAMMAR_CONFIG)
 endif
+ifneq ($(shell cat "$(LINK_CONFIG)" 2>/dev/null),$(LINK_CONFIG_VALUE))
+  .PHONY: $(LINK_CONFIG)
+endif
 
-$(PROGRAM): $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS) $(GRAMMAR_CONFIG)
-	$(CC) $(LDFLAGS) -o "$@" $(filter-out $(GRAMMAR_CONFIG),$^) $(GRAMMAR_LIBS) $(TS_LIBS) $(JPEG_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
+$(PROGRAM): $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS) $(GRAMMAR_CONFIG) $(LINK_CONFIG)
+	$(CC) $(LDFLAGS) -o "$@" $(filter %.o,$^) $(LINK_LIBS)
+
+$(EDITOR_CONFIG): | $(BUILD_DIR)
+	@$(call write_config,$(EDITOR_CONFIG_VALUE))
 
 $(GRAMMAR_CONFIG): | $(BUILD_DIR)
-	@printf '%s\n' $(call shell_quote,$(GRAMMAR_CONFIG_VALUE)) > "$@.tmp"
 	@$(RM) $(GRAMMAR_BUILD_FILES)
-	@mv "$@.tmp" "$@"
+	@$(call write_config,$(GRAMMAR_CONFIG_VALUE))
+
+$(LINK_CONFIG): | $(BUILD_DIR)
+	@$(call write_config,$(LINK_CONFIG_VALUE))
 
 $(BUILD_DIR):
 	mkdir -p "$@"
 
-# Test the actual runtime header, never the stub header in tests/.
-check-deps:
-	@printf '%s\n' '#include <tree_sitter/api.h>' | $(CC) $(CPPFLAGS) $(TS_CFLAGS) -std=c11 -x c -fsyntax-only - || { echo 'Install the Tree-sitter runtime development headers or set TS_CFLAGS.' >&2; exit 1; }
+check_tree_sitter_headers = printf '%s\n' '\#include <tree_sitter/api.h>' | \
+  $(CC) $(CPPFLAGS) $(TS_CFLAGS) $(CFLAGS) -std=c11 -x c -fsyntax-only - || \
+  { echo 'Install the Tree-sitter runtime development headers or set TS_CFLAGS.' >&2; exit 1; }
 
-$(BUILD_DIR)/skyvim.o: skyvim.c | $(BUILD_DIR) check-deps
+check-deps:
+	@$(check_tree_sitter_headers)
+
+$(BUILD_DIR)/skyvim.o: skyvim.c $(EDITOR_CONFIG) | $(BUILD_DIR)
+	@$(check_tree_sitter_headers)
 	$(CC) $(CPPFLAGS) $(TS_CFLAGS) $(IMAGE_CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c "$<" -o "$@"
 
 # Each grammar has its own generated tree_sitter/parser.h. Do not mix include paths.
@@ -128,8 +155,6 @@ $(eval $(call compile_grammar,md-inline-scanner,$(MD_INLINE_SRC),scanner))
 # Give a useful message for absent generated parser sources.
 $(C_SRC)/parser.c $(NASM_SRC)/parser.c $(MD_SRC)/parser.c $(MD_SRC)/scanner.c $(MD_INLINE_SRC)/parser.c $(MD_INLINE_SRC)/scanner.c:
 	@echo "Missing $@; run 'make deps' or set the grammar source paths/GRAMMAR_LIBS." >&2; exit 1
-
--include $(BUILD_DIR)/skyvim.d
 
 # Explicit network operation. Existing checkouts are never updated or overwritten.
 deps:
@@ -153,20 +178,33 @@ install: $(PROGRAM)
 uninstall:
 	$(RM) $(call shell_quote,$(DESTDIR)$(BINDIR)/$(PROGRAM))
 
-# Regression tests intentionally use the repository's Tree-sitter interface stub.
-# No production Tree-sitter library is needed for these targets.
-test: | $(BUILD_DIR)
+# The optional regression suite uses its own Tree-sitter interface stub.
+check-tests:
+	@test -f "$(REGRESSION_SOURCE)" || { echo 'Regression suite unavailable: $(REGRESSION_SOURCE) is missing.' >&2; exit 1; }
+
+test: | check-tests $(BUILD_DIR)
 	@set -eu; for flags in '' '-DNERD_MARKDOWN_ICON_WIDTH=2' '-DNERD_MARKDOWN_ICONS=0 -DSKYVIM_TS_PARSE_OPTIONS=1'; do \
-	  $(CC) -std=c11 -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all $$flags -Itests tests/regression.c $(PLATFORM_LIBS) -o "$(BUILD_DIR)/regression"; \
+	  $(CC) -std=c11 -O0 -g -fsanitize=address,undefined -fno-sanitize-recover=all $$flags -Itests "$(REGRESSION_SOURCE)" $(PLATFORM_LIBS) -o "$(BUILD_DIR)/regression"; \
 	  ASAN_OPTIONS=detect_leaks=$(LEAK_CHECK):halt_on_error=1 "$(BUILD_DIR)/regression"; \
 	done
 
-test-fast: | $(BUILD_DIR)
-	$(CC) -std=c11 -O2 -Itests tests/regression.c $(PLATFORM_LIBS) -o "$(BUILD_DIR)/regression-fast"
+test-fast: | check-tests $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Itests "$(REGRESSION_SOURCE)" $(PLATFORM_LIBS) -o "$(BUILD_DIR)/regression-fast"
 	"$(BUILD_DIR)/regression-fast"
 
 clean:
-	$(RM) "$(PROGRAM)" skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" "$(GRAMMAR_CONFIG)" "$(GRAMMAR_CONFIG).tmp" $(GRAMMAR_BUILD_FILES) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
+	$(RM) "$(PROGRAM)" skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" "$(EDITOR_CONFIG)" "$(EDITOR_CONFIG).tmp" "$(GRAMMAR_CONFIG)" "$(GRAMMAR_CONFIG).tmp" "$(LINK_CONFIG)" "$(LINK_CONFIG).tmp" $(GRAMMAR_BUILD_FILES) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
 
 help:
-	@printf '%s\n' 'make deps       Fetch missing grammar sources (network; no updates)' 'make [-j]       Build $(PROGRAM) offline using .deps or grammars' 'make test       ASan/UBSan regression; stub grammar, three variants' 'make test-fast  Optimized regression; stub grammar' 'make install    Install $(PROGRAM) into BINDIR' 'make uninstall  Remove $(PROGRAM) from BINDIR' 'make clean      Remove build products; keep dependency sources' 'Overrides: DEPS_DIR CC CFLAGS CPPFLAGS LDFLAGS TS_CFLAGS TS_LIBS GRAMMAR_LIBS PREFIX BINDIR DESTDIR'
+	@printf '%s\n' \
+	  'make deps        Fetch missing grammar sources (network; no updates)' \
+	  'make [-j]        Build $(PROGRAM) offline using .deps or grammars' \
+	  'make check-deps  Check the Tree-sitter runtime headers' \
+	  'make test        Run three ASan/UBSan variants (requires $(REGRESSION_SOURCE))' \
+	  'make test-fast   Run optimized regression tests (requires $(REGRESSION_SOURCE))' \
+	  'make install     Install $(PROGRAM) into BINDIR' \
+	  'make uninstall   Remove $(PROGRAM) from BINDIR' \
+	  'make clean       Remove build products; keep dependency sources' \
+	  'Build options: BUILD_DIR DEPS_DIR CC CPPFLAGS CFLAGS GRAMMAR_CFLAGS LDFLAGS LDLIBS' \
+	  'Dependencies: TS_CFLAGS TS_LIBS GRAMMAR_LIBS JPEG_CFLAGS JPEG_LIBS (empty JPEG_LIBS disables JPEG)' \
+	  'Install options: PREFIX BINDIR DESTDIR'
