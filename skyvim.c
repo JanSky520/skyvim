@@ -73,6 +73,9 @@ extern const TSLanguage *tree_sitter_markdown_inline(void);
 #endif
 #define FRAME_INTERVAL_MS 16
 #define GUIDE_FRAME_INTERVAL_MS 8
+#define SYNTAX_SLICE_MS 5
+#define SYNTAX_EDIT_SLICE_MS 12
+#define SYNTAX_RESUME_DELAY_MS 8
 #define GUIDE_GRADIENT_PERIOD 24
 #define GUIDE_PHASES 4
 #define INPUT_BATCH_MAX 256
@@ -326,7 +329,7 @@ typedef struct erow {
 typedef struct syntaxBracket {
     TSPoint point;
     unsigned char color;
-    char expected;
+    char token;
     size_t previous, mate;
 } syntaxBracket;
 
@@ -491,7 +494,7 @@ typedef struct editorConfig {
     struct stat fileSnapshot;
     int snapshotValid;
     int externalNotice;
-    TSTree *syntaxTree;
+    TSTree *syntaxTree, *syntaxParseBase;
     size_t syntaxInputLength;
     int syntaxLengthValid;
     size_t syntaxPrefixOffset;
@@ -500,8 +503,7 @@ typedef struct editorConfig {
     size_t syntaxBytes;
     int syntaxPrefixRow;
     int syntaxParseDirty;
-    int syntaxRetryCount;
-    int64_t syntaxRetryAt;
+    int64_t syntaxResumeAt;
     int syntaxPaintDirty;
     int syntaxPaintFirst, syntaxPaintEnd;
     int syntaxCacheFirst, syntaxCacheEnd;
@@ -509,7 +511,7 @@ typedef struct editorConfig {
     syntaxBracket *syntaxBrackets;
     size_t syntaxBracketCount, syntaxBracketCapacity;
     int syntaxBracketsDirty;
-    int bracketReuse, bracketShiftY, bracketShiftX, bracketShiftDelta;
+    int bracketDirtyFirst, bracketDirtyEnd, bracketRematch;
     indentScope guide;
     int guideCursorY, guideCursorX, guideValid;
     int newfile;
@@ -586,7 +588,6 @@ static size_t tabDrawFirst, tabDrawCount;
 static editorConfig *markdownDrawnBuffer;
 static int markdownDrawnMode, markdownDrawnFocus, markdownDrawnRowoff, markdownDrawnColoff;
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd);
-static void editorSyntaxBeforeInlineEdit(int y, int x, const char *removed, int removedLen, const char *added, int addedLen);
 static int editorSyntaxContext(void);
 static int editorMarkdownPairContext(int *context, int *nasm);
 static int editorFindBracketMate(int y, int x, TSPoint *mate);
@@ -789,19 +790,21 @@ static bool editorParseProgress(TSParseState *state){
     return stopSignal || editorNowMs()>=*(const int64_t *)state->payload;
 }
 #endif
-static TSTree *editorParseWithBudget(TSParser *parser,const TSTree *old,TSInput input,int budget){
+static TSTree *editorParseWithBudget(TSParser *parser, const TSTree *old, TSInput input, int budget, int resumable) {
 #if SKYVIM_TS_PARSE_OPTIONS && SKYVIM_PARSE_BUDGET_MS > 0
     int64_t deadline=editorNowMs()+budget;
     TSParseOptions options={.payload=&deadline,.progress_callback=editorParseProgress};
     TSTree *tree=ts_parser_parse_with_options(parser,old,input,options);
-    if(!tree)ts_parser_reset(parser); /* never resume cancelled input after an edit */
+    if (!tree && !resumable) ts_parser_reset(parser);
     return tree;
 #else
+    (void)budget;
+    (void)resumable;
     return ts_parser_parse(parser,old,input);
 #endif
 }
 
-static TSTree *editorParseBudgeted(TSParser *parser,const TSTree *old,TSInput input){return editorParseWithBudget(parser,old,input,SKYVIM_PARSE_BUDGET_MS);}
+static TSTree *editorParseBudgeted(TSParser *parser,const TSTree *old,TSInput input){return editorParseWithBudget(parser,old,input,SKYVIM_PARSE_BUDGET_MS,0);}
 static int editorReadByte(void) {
     if (stopSignal) return -1;
     if (inputPos == inputLen) {
@@ -1397,7 +1400,6 @@ typedef struct editorChange {
     const char *removed,*inserted;
     int removedLen,insertedLen;
     int undoKind; /* -1 for undo replay */
-    int plainSyntax;
 } editorChange;
 /* Undo and parser adapters keep their original algorithms and transaction rules. */
 static void undoBeforeTextChange(const editorChange *change){
@@ -1422,9 +1424,8 @@ static void syntaxBeforeTextChange(const editorChange *change){
         (uint32_t)added+(change->kind==CHANGE_INSERT_ROW),
         (TSPoint){(uint32_t)y+(change->kind==CHANGE_DELETE_ROW),0},
         (TSPoint){(uint32_t)y+(change->kind==CHANGE_INSERT_ROW),0});
-    else if(change->plainSyntax)editorSyntaxBeforeEdit(y,x,(uint32_t)removed,(uint32_t)added,
+    else editorSyntaxBeforeEdit(y,x,(uint32_t)removed,(uint32_t)added,
         (TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)removed},(TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)added});
-    else editorSyntaxBeforeInlineEdit(y,x,change->removed,removed,change->inserted,added);
 }
 /* A very narrow fast path: plain short body lines, no delimiters or
  * indentation changes. Reuse indexes only after the parser confirms there
@@ -1446,7 +1447,6 @@ static int documentPlainEdit(const editorChange *c){
 }
 static void editorChangeBegin(const editorChange *change){
     if(E.loadingRows)return;
-    E.syntaxRetryAt=0;E.syntaxRetryCount=0;
     if(documentPlainEdit(change)&&(E.mdStableCandidate||!E.syntaxParseDirty)){
         if(!E.mdStableCandidate){E.mdStableCandidate=1;E.mdStableBase=E.mdRevision;E.mdStableHeadings=E.mdHeadingValid&&E.mdHeadingRevision==E.mdRevision;}
     }else E.mdStableCandidate=0;
@@ -1603,7 +1603,7 @@ static void editorRowAppendString(erow *row, const char *s, size_t len) {
         die("行过长");
     }
     editorChangeBegin(&(editorChange){.kind=CHANGE_INLINE,.row=(int)(row-E.row),.column=row->size,
-        .inserted=s,.insertedLen=(int)len,.undoKind=UNDO_ROW_RESTORE,.plainSyntax=1});
+        .inserted=s,.insertedLen=(int)len,.undoKind=UNDO_ROW_RESTORE});
     editorReserveChars(row, (size_t)row->size + len + 1);
     memcpy(&row->chars[row->size], s, len);
     row->size += (int)len;
@@ -1726,7 +1726,7 @@ static void editorInsertNewline(void) {
         editorSetRowEol(row, E.eol);
         navigationRelocate(activeBuffer,E.cy,E.cx,E.cy+1,0);
         editorChangeBegin(&(editorChange){.kind=CHANGE_INLINE,.row=E.cy,.column=E.cx,
-            .removed=row->chars+E.cx,.removedLen=row->size-E.cx,.undoKind=UNDO_ROW_RESTORE,.plainSyntax=1});
+            .removed=row->chars+E.cx,.removedLen=row->size-E.cx,.undoKind=UNDO_ROW_RESTORE});
         row->size = E.cx;
         row->chars[row->size] = '\0';
         bufferUpdateRow(activeBuffer,row);
@@ -1889,7 +1889,7 @@ static void editorSmartNewline(void) {
 
 static void editorRowDelBracket(erow *row, int at) {
     editorChangeBegin(&(editorChange){.kind=CHANGE_INLINE,.row=(int)(row-E.row),.column=at,
-        .removed=row->chars+at,.removedLen=1,.undoKind=UNDO_TEXT_INSERT,.plainSyntax=1});
+        .removed=row->chars+at,.removedLen=1,.undoKind=UNDO_TEXT_INSERT});
     memmove(row->chars + at, row->chars + at + 1, (size_t)(row->size - at));
     row->size--;
     bufferAccountRow(activeBuffer, row);
@@ -2954,18 +2954,21 @@ static void syntaxReclaimInactivePaint(void){
     }
 }
 static void editorSyntaxResetTree(void) {
-    E.syntaxRetryAt=0;E.syntaxRetryCount=0;E.mdStableCandidate=0;
+    if (E.syntaxResumeAt) ts_parser_reset(E.parser);
+    E.syntaxResumeAt = 0; E.mdStableCandidate = 0;
     memset(E.mdTables, 0, sizeof(E.mdTables));
     editorMarkdownClearCache();
     if (E.syntaxTree) ts_tree_delete(E.syntaxTree);
-    E.syntaxTree = NULL;
+    if (E.syntaxParseBase) ts_tree_delete(E.syntaxParseBase);
+    E.syntaxTree = E.syntaxParseBase = NULL;
     free(E.syntaxBrackets);
     E.syntaxBrackets = NULL;
     E.syntaxBracketCount = E.syntaxBracketCapacity = 0;
     E.syntaxPrefixRow = 0; E.syntaxPrefixOffset = 0; E.syntaxLengthValid = 0;
     free(E.syntaxOffsets); E.syntaxOffsets = NULL;
     E.syntaxOffsetCount = E.syntaxOffsetCapacity = 0;
-    E.bracketReuse = 0;
+    E.bracketDirtyFirst = E.bracketRematch = 0;
+    E.bracketDirtyEnd = INT_MAX;
     E.syntaxPaintFirst = E.syntaxPaintEnd = 0;
     editorMarkdownCleanupPaint(0,0);
     E.syntaxCacheFirst = E.syntaxCacheEnd = 0;
@@ -3003,10 +3006,60 @@ static size_t editorSyntaxOffset(int y) {
     return E.syntaxPrefixOffset;
 }
 
+static size_t editorBracketRowStart(uint32_t row) {
+    size_t lo = 0, hi = E.syntaxBracketCount;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (E.syntaxBrackets[mid].point.row < row) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static void editorInvalidateBrackets(int first, int end) {
+    if (!E.syntaxBracketsDirty) {
+        E.bracketDirtyFirst = first;
+        E.bracketDirtyEnd = end;
+    } else {
+        if (first < E.bracketDirtyFirst) E.bracketDirtyFirst = first;
+        if (end > E.bracketDirtyEnd) E.bracketDirtyEnd = end;
+    }
+    E.syntaxBracketsDirty = 1;
+}
+
+/* Brackets on touched rows will be queried again. Keep the coordinates of
+   cached rows after an insertion/deletion in the new document's row space. */
+static void editorBracketEdit(int y, TSPoint oldEnd, TSPoint newEnd, int delta) {
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) return;
+    if (delta && (!E.syntaxBracketsDirty || E.bracketDirtyEnd != INT_MAX)) {
+        size_t first = editorBracketRowStart((uint32_t)y);
+        size_t next = editorBracketRowStart(oldEnd.row + 1);
+        if (first != next) {
+            memmove(E.syntaxBrackets + first, E.syntaxBrackets + next,
+                    (E.syntaxBracketCount - next) * sizeof(*E.syntaxBrackets));
+            E.syntaxBracketCount -= next - first;
+            E.bracketRematch = 1;
+        }
+        for (size_t i = first; i < E.syntaxBracketCount; i++)
+            E.syntaxBrackets[i].point.row = (uint32_t)((int64_t)E.syntaxBrackets[i].point.row + delta);
+        if (delta > 0 && E.syntaxBracketsDirty && E.bracketDirtyEnd > y)
+            E.bracketDirtyEnd = E.bracketDirtyEnd > INT_MAX - delta ? INT_MAX : E.bracketDirtyEnd + delta;
+    }
+    editorInvalidateBrackets(y, newEnd.row >= INT_MAX ? INT_MAX : (int)newEnd.row + 1);
+}
+
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd) {
-    E.bracketReuse = 0;
-    E.syntaxParseDirty = E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
+    if (E.syntaxResumeAt) {
+        /* The parser borrows row text. Reset before mutating it, and keep the
+           previous tree available as the base for the new edit. */
+        ts_parser_reset(E.parser);
+        E.syntaxResumeAt = 0;
+        E.syntaxTree = E.syntaxParseBase;
+        E.syntaxParseBase = NULL;
+    }
+    E.syntaxParseDirty = E.syntaxPaintDirty = 1;
     int delta = (int)newEnd.row - (int)oldEnd.row;
+    editorBracketEdit(y, oldEnd, newEnd, delta);
     if (delta && y < E.syntaxCacheEnd) {
         if (y < E.syntaxCacheFirst) E.syntaxCacheFirst = y;
         if (delta > 0 && E.syntaxCacheEnd <= INT_MAX - delta) E.syntaxCacheEnd += delta;
@@ -3026,53 +3079,6 @@ static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t adde
         .start_point = {(uint32_t)y, (uint32_t)x}, .old_end_point = oldEnd, .new_end_point = newEnd
     };
     ts_tree_edit(E.syntaxTree, &edit);
-}
-
-static int editorIdentifierBytes(const char *bytes, int len) {
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)bytes[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return 0;
-    }
-    return 1;
-}
-
-static void editorSyntaxBeforeInlineEdit(int y, int x, const char *removed, int removedLen, const char *added, int addedLen) {
-    int reuse = 0;
-    TSPoint start = {(uint32_t)y, (uint32_t)x};
-    TSPoint oldEnd = {(uint32_t)y, (uint32_t)x + (uint32_t)removedLen};
-    TSPoint newEnd = {(uint32_t)y, (uint32_t)x + (uint32_t)addedLen};
-    if (E.syntaxLanguage == SYNTAX_C && E.syntaxTree && !E.syntaxParseDirty && !E.syntaxBracketsDirty &&
-        x > 0 && x + removedLen < E.row[y].size && editorIdentifierBytes(removed, removedLen) && editorIdentifierBytes(added, addedLen)) {
-        TSNode root = ts_tree_root_node(E.syntaxTree);
-        TSNode node = ts_node_descendant_for_point_range(root, (TSPoint){(uint32_t)y, (uint32_t)x - 1},
-            (TSPoint){(uint32_t)y, (uint32_t)x + (uint32_t)removedLen + 1});
-        if (!ts_node_is_null(node) && !ts_node_has_error(root)) {
-            const char *type = ts_node_type(node);
-            TSPoint first = ts_node_start_point(node), last = ts_node_end_point(node);
-            reuse = (!strcmp(type, "identifier") || !strcmp(type, "field_identifier") || !strcmp(type, "type_identifier")) &&
-                first.row == (uint32_t)y && last.row == (uint32_t)y && first.column < start.column && last.column > oldEnd.column;
-        }
-    }
-    editorSyntaxBeforeEdit(y, x, (uint32_t)removedLen, (uint32_t)addedLen, oldEnd, newEnd);
-    if (reuse && E.syntaxTree) {
-        E.bracketReuse = 1;
-        E.bracketShiftY = y;
-        E.bracketShiftX = x + removedLen;
-        E.bracketShiftDelta = addedLen - removedLen;
-    }
-}
-
-static void editorShiftBracketColumns(void) {
-    size_t lo = 0, hi = E.syntaxBracketCount;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        TSPoint p = E.syntaxBrackets[mid].point;
-        if (p.row < (uint32_t)E.bracketShiftY || (p.row == (uint32_t)E.bracketShiftY && p.column < (uint32_t)E.bracketShiftX)) lo = mid + 1;
-        else hi = mid;
-    }
-    for (size_t i = lo; i < E.syntaxBracketCount && E.syntaxBrackets[i].point.row == (uint32_t)E.bracketShiftY; i++) {
-        E.syntaxBrackets[i].point.column = (uint32_t)((int64_t)E.syntaxBrackets[i].point.column + E.bracketShiftDelta);
-    }
 }
 
 static const char *editorSyntaxRead(void *payload, uint32_t byteIndex, TSPoint point, uint32_t *bytesRead) {
@@ -3156,6 +3162,7 @@ static int editorInitTreeSitter(void) {
             return -1;
         }
     }
+    E.bracketDirtyEnd = INT_MAX;
     E.syntaxDirty = E.syntaxParseDirty = E.syntaxPaintDirty = E.syntaxBracketsDirty = 1;
     return 1;
 }
@@ -3354,44 +3361,61 @@ static void markdownPreservePlainIndexes(void){
 }
 static void editorSyntaxParse(void) {
     if (!E.parser || !E.syntaxParseDirty) return;
-    if(E.syntaxRetryAt && editorNowMs()<E.syntaxRetryAt)return;
+    int resuming = E.syntaxResumeAt != 0;
+    if (resuming && editorNowMs() < E.syntaxResumeAt) return;
     E.syntaxInputLength = E.syntaxBytes; E.syntaxLengthValid = 1;
     size_t len = E.syntaxInputLength;
     if (len > SYNTAX_MAX_BYTES) {
         if (!E.syntaxLimited) editorSetStatusMessage(" Tree-sitter paused: file exceeds %zu bytes", (size_t)SYNTAX_MAX_BYTES);
         if (!E.syntaxLimited) { screenChanged=1; editorSyntaxClear(); editorSyntaxResetTree(); }
-        E.syntaxLimited = 1; E.syntaxParseDirty = 0;E.syntaxRetryAt=0;E.syntaxRetryCount=0;
+        E.syntaxLimited = 1; E.syntaxParseDirty = 0;
         return;
     }
     if (E.syntaxLimited) editorSetStatusMessage(" Tree-sitter resumed");
     E.syntaxLimited = 0;
     TSInput input = {.payload = activeBuffer, .read = editorSyntaxRead, .encoding = TSInputEncodingUTF8};
-    TSTree *tree = editorParseWithBudget(E.parser,E.syntaxTree,input,SKYVIM_PARSE_BUDGET_MS*(1<<E.syntaxRetryCount));
-    int keepBrackets = 0, keepIndexes=0;
-    if(tree&&E.syntaxTree&&E.mdStableCandidate&&!ts_node_has_error(ts_tree_root_node(tree))){
-        uint32_t count=0;TSRange *ranges=ts_tree_get_changed_ranges(E.syntaxTree,tree,&count);free(ranges);keepIndexes=count==0;
-    }
-    if (tree && E.syntaxTree && E.bracketReuse && !ts_node_has_error(ts_tree_root_node(tree))) {
-        uint32_t count = 0;
-        TSRange *ranges = ts_tree_get_changed_ranges(E.syntaxTree, tree, &count);
-        keepBrackets = count == 0;
-        free(ranges);
-        if (keepBrackets) editorShiftBracketColumns();
-    }
-    E.bracketReuse = 0;
-    if (E.syntaxTree) ts_tree_delete(E.syntaxTree);
-    E.syntaxTree = tree;
-    if(keepIndexes)markdownPreservePlainIndexes();E.mdStableCandidate=0;
-    E.syntaxParseDirty = 0; E.syntaxPaintDirty = 1; E.syntaxBracketsDirty = !keepBrackets;
+    TSTree *base = resuming ? E.syntaxParseBase : E.syntaxTree;
+    /* An edited tree usually finishes in one pass. Give it room to recover
+       a changed block before falling back to short background slices. */
+    int budget = base && !resuming ? SYNTAX_EDIT_SLICE_MS : SYNTAX_SLICE_MS;
+    if (budget > SKYVIM_PARSE_BUDGET_MS) budget = SKYVIM_PARSE_BUDGET_MS;
+    TSTree *tree = editorParseWithBudget(E.parser, base, input, budget, 1);
     if (!tree) {
-        int attempts=E.syntaxRetryCount;
-        markdownInvalidateFoldView(activeBuffer);
-        screenChanged=1; editorSyntaxClear(); editorSyntaxResetTree(); E.syntaxParseDirty = 0;
-        E.syntaxRetryCount=attempts;
-        if(E.syntaxRetryCount<3){E.syntaxRetryCount++;E.syntaxRetryAt=editorNowMs()+100*E.syntaxRetryCount;E.syntaxParseDirty=1;}
-        else {E.syntaxRetryCount=0;E.syntaxRetryAt=0;}
-        editorSetStatusMessage(" Tree-sitter: parse failed or budget reached");
-    }else {E.syntaxRetryAt=0;E.syntaxRetryCount=0;}
+        if (E.syntaxTree) {
+            /* Keep the edited tree for incremental parsing only. Drawing and
+               syntax-sensitive commands must never use its stale captures. */
+            markdownInvalidateFoldView(activeBuffer);
+            editorSyntaxClear();
+            screenChanged = 1;
+        }
+        E.syntaxTree = NULL;
+        E.syntaxParseBase = base;
+        E.syntaxResumeAt = editorNowMs() + SYNTAX_RESUME_DELAY_MS;
+        return;
+    }
+    int checkBrackets = E.syntaxLanguage != SYNTAX_MARKDOWN && E.syntaxBracketsDirty &&
+                        E.bracketDirtyEnd != INT_MAX;
+    int checkIndexes = E.mdStableCandidate && !ts_node_has_error(ts_tree_root_node(tree));
+    if (base && (checkBrackets || checkIndexes)) {
+        uint32_t count = 0;
+        TSRange *ranges = ts_tree_get_changed_ranges(base, tree, &count);
+        if (checkIndexes && !count) markdownPreservePlainIndexes();
+        if (checkBrackets) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t end = ranges[i].end_point.row;
+                editorInvalidateBrackets((int)ranges[i].start_point.row, end >= INT_MAX ? INT_MAX : (int)end + 1);
+            }
+        }
+        free(ranges);
+    }
+    if (base) ts_tree_delete(base);
+    E.syntaxParseBase = NULL;
+    E.syntaxResumeAt = 0;
+    E.syntaxTree = tree;
+    E.mdStableCandidate = 0;
+    E.syntaxParseDirty = 0;
+    E.syntaxPaintDirty = 1;
+    if (resuming) screenChanged = 1;
 }
 
 static int editorSyntaxContext(void) {
@@ -3468,10 +3492,33 @@ static int editorSyntaxContext(void) {
     return context == 4 ? 1 : context;
 }
 
+static char editorClosingBracket(char c) {
+    return c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : 0;
+}
+
+static void editorPairBrackets(void) {
+    size_t top = SIZE_MAX, depth = 0;
+    for (size_t i = 0; i < E.syntaxBracketCount; i++) {
+        syntaxBracket *bracket = &E.syntaxBrackets[i];
+        bracket->color = HL_BRACKET;
+        bracket->previous = top;
+        bracket->mate = SIZE_MAX;
+        if (editorClosingBracket(bracket->token)) {
+            top = i;
+            depth++;
+        } else if (top != SIZE_MAX && editorClosingBracket(E.syntaxBrackets[top].token) == bracket->token) {
+            depth--;
+            unsigned char color = (unsigned char)(HL_RAINBOW_0 + depth % (HL_RAINBOW_COUNT - HL_RAINBOW_0));
+            E.syntaxBrackets[top].color = bracket->color = color;
+            E.syntaxBrackets[top].mate = i;
+            bracket->mate = top;
+            top = E.syntaxBrackets[top].previous;
+        } else { top = SIZE_MAX; depth = 0; }
+    }
+}
+
 static void editorRainbowBrackets(void) {
-    if (!E.syntaxBracketsDirty) return;
-    E.syntaxBracketsDirty = 0; E.syntaxBracketCount = 0;
-    if (!E.syntaxTree || E.syntaxLanguage == SYNTAX_MARKDOWN) return;
+    if (!E.syntaxBracketsDirty || !E.syntaxTree || E.syntaxLanguage == SYNTAX_MARKDOWN) return;
     TSQuery **bracketQuery = E.syntaxLanguage == SYNTAX_NASM ? &sharedNasmBracketQuery : &sharedBracketQuery;
     if (!*bracketQuery) {
         static const char query[] = "[\"(\" \")\" \"[\" \"]\" \"{\" \"}\"] @bracket";
@@ -3480,40 +3527,69 @@ static void editorRainbowBrackets(void) {
         *bracketQuery = ts_query_new(language, query, (uint32_t)(sizeof(query) - 1), &offset, &error);
     }
     TSQueryCursor *cursor = editorSyntaxCursor();
-    if (!cursor || !*bracketQuery) return;
-    ts_query_cursor_set_point_range(cursor, (TSPoint){0, 0}, (TSPoint){UINT32_MAX, UINT32_MAX});
-    ts_query_cursor_exec(cursor, *bracketQuery, ts_tree_root_node(E.syntaxTree));
-    TSQueryMatch match; uint32_t capture;
-    size_t top = SIZE_MAX, depth = 0;
-    while (ts_query_cursor_next_capture(cursor, &match, &capture)) {
-        TSNode node = match.captures[capture].node;
-        if (editorSyntaxLiteralNode(node)) continue;
-        TSPoint point = ts_node_start_point(node), end = ts_node_end_point(node);
-        if (end.row != point.row || end.column != point.column + 1) continue;
-        if (point.row >= (uint32_t)E.numrows || point.column >= (uint32_t)E.row[point.row].size) continue;
-        char c = E.row[point.row].chars[point.column];
-        char expected = c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : 0;
-        if (!expected && c != ')' && c != ']' && c != '}') continue;
-        if (E.syntaxBracketCount == E.syntaxBracketCapacity) {
-            E.syntaxBracketCapacity = editorGrowCapacity(E.syntaxBracketCapacity, E.syntaxBracketCount + 1);
-            E.syntaxBrackets = xrealloc(E.syntaxBrackets, E.syntaxBracketCapacity * sizeof(*E.syntaxBrackets));
-        }
-        size_t i = E.syntaxBracketCount++;
-        E.syntaxBrackets[i] = (syntaxBracket){point, HL_BRACKET, expected, top, SIZE_MAX};
-        if (expected) { top = i; depth++; }
-        else if (top != SIZE_MAX && E.syntaxBrackets[top].expected == c) {
-            depth--;
-            unsigned char color = (unsigned char)(HL_RAINBOW_0 + depth % (HL_RAINBOW_COUNT - HL_RAINBOW_0));
-            E.syntaxBrackets[top].color = E.syntaxBrackets[i].color = color;
-            E.syntaxBrackets[top].mate = i;
-            E.syntaxBrackets[i].mate = top;
-            top = E.syntaxBrackets[top].previous;
-        } else { top = SIZE_MAX; depth = 0; }
+    if (!cursor || !*bracketQuery) {
+        E.syntaxBracketCount = 0;
+        E.bracketDirtyFirst = 0;
+        E.bracketDirtyEnd = INT_MAX;
+        return;
     }
-}
-
-static char editorClosingBracket(char c) {
-    return c == '(' ? ')' : c == '[' ? ']' : c == '{' ? '}' : 0;
+    uint32_t first = (uint32_t)E.bracketDirtyFirst;
+    uint32_t end = (uint32_t)(E.bracketDirtyEnd < E.numrows ? E.bracketDirtyEnd : E.numrows);
+    size_t start = editorBracketRowStart(first), next = editorBracketRowStart(end);
+    if (first > end) start = next;
+    int replaceAll = start == 0 && next == E.syntaxBracketCount;
+    syntaxBracket local[64];
+    syntaxBracket *found = replaceAll ? E.syntaxBrackets : local;
+    size_t count = 0, capacity = replaceAll ? E.syntaxBracketCapacity : sizeof(local) / sizeof(*local);
+    if (first < end) {
+        ts_query_cursor_set_point_range(cursor, (TSPoint){first, 0}, (TSPoint){end, 0});
+        ts_query_cursor_exec(cursor, *bracketQuery, ts_tree_root_node(E.syntaxTree));
+        TSQueryMatch match;
+        uint32_t capture;
+        while (ts_query_cursor_next_capture(cursor, &match, &capture)) {
+            TSNode node = match.captures[capture].node;
+            TSPoint point = ts_node_start_point(node), finish = ts_node_end_point(node);
+            if (point.row < first || point.row >= end || finish.row != point.row ||
+                finish.column != point.column + 1 || point.column >= (uint32_t)E.row[point.row].size ||
+                editorSyntaxLiteralNode(node)) continue;
+            char token = E.row[point.row].chars[point.column];
+            if (!editorClosingBracket(token) && token != ')' && token != ']' && token != '}') continue;
+            if (count == capacity) {
+                capacity = editorGrowCapacity(capacity, count + 1);
+                if (found == local) {
+                    found = xmalloc(capacity * sizeof(*found));
+                    memcpy(found, local, count * sizeof(*found));
+                } else found = xrealloc(found, capacity * sizeof(*found));
+            }
+            found[count++] = (syntaxBracket){.point = point, .token = token};
+        }
+    }
+    if (replaceAll) {
+        E.syntaxBrackets = found;
+        E.syntaxBracketCount = count;
+        E.syntaxBracketCapacity = capacity;
+        editorPairBrackets();
+    } else {
+        int same = count == next - start;
+        for (size_t i = 0; same && i < count; i++)
+            same = found[i].token == E.syntaxBrackets[start + i].token;
+        if (same) {
+            for (size_t i = 0; i < count; i++) E.syntaxBrackets[start + i].point = found[i].point;
+        } else {
+            size_t total = E.syntaxBracketCount - (next - start) + count;
+            if (total > E.syntaxBracketCapacity) {
+                E.syntaxBracketCapacity = editorGrowCapacity(E.syntaxBracketCapacity, total);
+                E.syntaxBrackets = xrealloc(E.syntaxBrackets, E.syntaxBracketCapacity * sizeof(*E.syntaxBrackets));
+            }
+            memmove(E.syntaxBrackets + start + count, E.syntaxBrackets + next,
+                    (E.syntaxBracketCount - next) * sizeof(*E.syntaxBrackets));
+            if (count) memcpy(E.syntaxBrackets + start, found, count * sizeof(*found));
+            E.syntaxBracketCount = total;
+        }
+        if (!same || E.bracketRematch) editorPairBrackets();
+        if (found != local) free(found);
+    }
+    E.syntaxBracketsDirty = E.bracketRematch = 0;
 }
 
 static int editorBracketFallback(int targetY, int targetX, TSPoint *mate) {
@@ -3597,8 +3673,8 @@ static int editorFindBracketMate(int y, int x, TSPoint *mate) {
         }
         return 0;
     }
-    if (E.parser) {
-        editorSyntaxParse();
+    if (E.parser) editorSyntaxParse();
+    if (E.syntaxTree) {
         editorRainbowBrackets();
         size_t lo = 0, hi = E.syntaxBracketCount;
         while (lo < hi) {
@@ -3620,12 +3696,7 @@ static int editorFindBracketMate(int y, int x, TSPoint *mate) {
 }
 
 static void editorSyntaxPaintRainbow(void) {
-    size_t lo = 0, hi = E.syntaxBracketCount;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (E.syntaxBrackets[mid].point.row < (uint32_t)E.syntaxPaintFirst) lo = mid + 1; else hi = mid;
-    }
-    for (size_t i = lo; i < E.syntaxBracketCount; i++) {
+    for (size_t i = editorBracketRowStart((uint32_t)E.syntaxPaintFirst); i < E.syntaxBracketCount; i++) {
         syntaxBracket *b = &E.syntaxBrackets[i];
         if (b->point.row >= (uint32_t)E.syntaxPaintEnd) break;
         erow *row = &E.row[b->point.row];
@@ -5052,6 +5123,7 @@ static void editorEnterHex(void) {
     editorMarkdownFoldInvalidate();
     E.mdRevision++;editorNavigationForget();
     if(!E.hexPaged)editorHexReserve(total);
+    editorSyntaxResetTree();
     for (int i = 0; i < E.numrows; i++) {
         erow *row = &E.row[i];
         if(!E.hexPaged){
@@ -5065,7 +5137,6 @@ static void editorEnterHex(void) {
     free(E.row); E.row = NULL; E.numrows = 0; E.rowCapacity = 0; E.textBytes = E.syntaxBytes = 0;
     E.mdPaintCount=0;
     memset(E.encodingCounts, 0, sizeof(E.encodingCounts));
-    editorSyntaxResetTree();
     E.hexPos = cursor; E.hexTop = 0; E.hexNibble = -1;
     E.textSearchJob.active=0;
     E.hexView = E.hexChanged = screenChanged = 1;
@@ -9512,7 +9583,7 @@ static void editorUndo(void) {
         case UNDO_TEXT_REMOVE: {
             erow *r=&E.row[c->pos];size_t at=(size_t)c->eol;
             editorChangeBegin(&(editorChange){.kind=CHANGE_INLINE,.row=(int)c->pos,.column=(int)at,
-                .removed=r->chars+at,.removedLen=(int)c->len,.undoKind=-1,.plainSyntax=1});
+                .removed=r->chars+at,.removedLen=(int)c->len,.undoKind=-1});
             memmove(r->chars+at,r->chars+at+c->len,(size_t)r->size-at-c->len+1);
             r->size-=(int)c->len;bufferUpdateRow(activeBuffer,r);break;
         }
@@ -10144,7 +10215,8 @@ static int editorWhichKeyTick(int64_t now){
 }
 static int64_t editorTaskWake(int64_t now,int64_t wake){
     if(E.pendingPrefix&&E.whichKeyDeadline&&E.whichKeyDeadline<wake)wake=E.whichKeyDeadline;
-    if(E.syntaxRetryAt&&E.syntaxRetryAt<wake)wake=E.syntaxRetryAt;
+    if (E.syntaxResumeAt && E.syntaxResumeAt < wake && !E.hexView &&
+        G.screenrows > 0 && G.screencols > 0) wake = E.syntaxResumeAt;
     if(E.hexView?E.hexSearchJob.active:E.textSearchJob.active)wake=now;
     return wake;
 }
@@ -10154,7 +10226,6 @@ static int editorPumpSearchTasks(void){
 static int editorPumpTasks(void){
     int changed=editorPumpSearchTasks();int64_t now=editorNowMs();
     if(editorWhichKeyTick(now))changed=1;
-    if(E.syntaxRetryAt&&now>=E.syntaxRetryAt){E.syntaxDirty=1;editorSyntaxParse();changed=1;}
     return changed;
 }
 int main(int argc, char *argv[]) {
@@ -10218,6 +10289,7 @@ int main(int argc, char *argv[]) {
         int64_t batchEnd = editorNowMs() + FRAME_INTERVAL_MS / 2;
         char pasted[INPUT_BATCH_MAX * 4]; size_t pastedLen = 0;
         int panKey=0,panSteps=0,panX=0,panY=0;
+        int typedText = 0, drainedInput = 0;
         for (int i = 0; i < INPUT_BATCH_MAX && !stopSignal; i++) {
             int key = editorReadKey();
             if(key!=-1 && panSteps && (key!=panKey || G.mousex!=panX || G.mousey!=panY)){
@@ -10232,12 +10304,15 @@ int main(int argc, char *argv[]) {
                     if (n) { memcpy(pasted + pastedLen, bytes, (size_t)n); pastedLen += (size_t)n; }
                 } else {
                     if (pastedLen) { editorPasteBatch(pasted, pastedLen); pastedLen = 0; }
+                    if (!pasteActive && !E.hexView && E.mode == MODE_INSERT &&
+                        (editorIsTextKey(key) || key == '\r' || key == '\n' || key == BACKSPACE || key == DEL_KEY))
+                        typedText = 1;
                     editorProcessKeypress(key);
-                    editorClampNormalCursor();
                     if (!pasteActive && G.screenrows > 0 && G.screencols > 0) editorScroll();
+                    else editorClampNormalCursor();
                 }
                 pendingFrame = 1;
-            } else if (inputPos == inputLen) break;
+            } else if (inputPos == inputLen) { drainedInput = 1; break; }
             if (editorNowMs() >= batchEnd) break;
         }
         if(panSteps){G.mousex=panX;G.mousey=panY;editorFlushWheel(panKey,panSteps);}
@@ -10246,8 +10321,13 @@ int main(int argc, char *argv[]) {
         if (pendingFrame && G.screenrows > 0 && G.screencols > 0) editorScroll();
         now = editorNowMs();
         int timed = now >= nextStatusSample || now >= nextFileCheck;
+        int syntaxDue = E.syntaxResumeAt && now >= E.syntaxResumeAt && !E.hexView &&
+                        G.screenrows > 0 && G.screencols > 0;
         int animation = !E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0;
-        if (timed || ((pendingFrame || animation) && now >= nextFrame)) {
+        /* Echo a drained burst of typing now. Keep continuous traffic and
+           bracketed paste on the frame clock. */
+        if (timed || syntaxDue || (typedText && drainedInput && !pasteActive) ||
+            ((pendingFrame || animation) && now >= nextFrame)) {
             editorRefreshScreen();
             int interval = !E.hexView && E.guide.running ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
             int64_t done = editorNowMs();

@@ -7,7 +7,21 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DESTDIR ?=
 BUILD_DIR ?= build
-DEPS_DIR ?= .deps
+
+# Prefer a complete checkout in .deps, or reuse the older grammars directory.
+# Leave an explicit DEPS_DIR untouched, and use .deps for fresh downloads.
+GRAMMAR_FILES := tree-sitter-c/src/parser.c \
+                 tree-sitter-nasm/src/parser.c \
+                 tree-sitter-markdown/tree-sitter-markdown/src/parser.c \
+                 tree-sitter-markdown/tree-sitter-markdown/src/scanner.c \
+                 tree-sitter-markdown/tree-sitter-markdown-inline/src/parser.c \
+                 tree-sitter-markdown/tree-sitter-markdown-inline/src/scanner.c
+grammar_files_in = $(addprefix $(1)/,$(GRAMMAR_FILES))
+complete_grammar_dir = $(if $(filter-out $(wildcard $(call grammar_files_in,$(1))),$(call grammar_files_in,$(1))),,$(1))
+ifeq ($(origin DEPS_DIR),undefined)
+  DEPS_DIR := $(or $(call complete_grammar_dir,.deps),$(call complete_grammar_dir,grammars),.deps)
+endif
+
 CFLAGS ?= -O2
 GRAMMAR_CFLAGS ?= -O2
 TS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null)
@@ -32,17 +46,36 @@ else
   LEAK_CHECK ?= 1
 endif
 
+GRAMMAR_OBJECTS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o md-parser.o md-scanner.o md-inline-parser.o md-inline-scanner.o)
+GRAMMAR_BUILD_FILES := $(GRAMMAR_OBJECTS) $(GRAMMAR_OBJECTS:.o=.d)
 ifeq ($(strip $(GRAMMAR_LIBS)),)
-  GRAMMAR_OBJS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o md-parser.o md-scanner.o md-inline-parser.o md-inline-scanner.o)
+  GRAMMAR_OBJS := $(GRAMMAR_OBJECTS)
+  GRAMMAR_CONFIG_VALUE := sources $(C_SRC) $(NASM_SRC) $(MD_SRC) $(MD_INLINE_SRC)
 else
   GRAMMAR_OBJS :=
+  GRAMMAR_CONFIG_VALUE := libraries $(strip $(GRAMMAR_LIBS))
 endif
+GRAMMAR_CONFIG := $(BUILD_DIR)/grammar-config
+shell_quote = '$(subst ','"'"',$(1))'
 
 .PHONY: all deps check-deps clean install uninstall test test-fast help
 all: skyvim
 
-skyvim: $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS)
-	$(CC) $(LDFLAGS) -o "$@" $^ $(GRAMMAR_LIBS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
+# Old .d files can refer to parser sources that moved out of the build.
+# Ignore those dependencies on a configuration change and rebuild their objects.
+ifeq ($(shell cat "$(GRAMMAR_CONFIG)" 2>/dev/null),$(GRAMMAR_CONFIG_VALUE))
+  -include $(GRAMMAR_OBJS:.o=.d)
+else
+  .PHONY: $(GRAMMAR_CONFIG)
+endif
+
+skyvim: $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS) $(GRAMMAR_CONFIG)
+	$(CC) $(LDFLAGS) -o "$@" $(filter-out $(GRAMMAR_CONFIG),$^) $(GRAMMAR_LIBS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
+
+$(GRAMMAR_CONFIG): | $(BUILD_DIR)
+	@printf '%s\n' $(call shell_quote,$(GRAMMAR_CONFIG_VALUE)) > "$@.tmp"
+	@$(RM) $(GRAMMAR_BUILD_FILES)
+	@mv "$@.tmp" "$@"
 
 $(BUILD_DIR):
 	mkdir -p "$@"
@@ -56,7 +89,7 @@ $(BUILD_DIR)/skyvim.o: skyvim.c | $(BUILD_DIR) check-deps
 
 # Each grammar has its own generated tree_sitter/parser.h. Do not mix include paths.
 define compile_grammar
-$(BUILD_DIR)/$(1).o: $(2)/$(3).c | $(BUILD_DIR)
+$(BUILD_DIR)/$(1).o: $(2)/$(3).c $(GRAMMAR_CONFIG) | $(BUILD_DIR)
 	$$(CC) $$(CPPFLAGS) $$(TS_CFLAGS) $$(GRAMMAR_CFLAGS) -std=c11 -I"$(2)" -MMD -MP -c "$$<" -o "$$@"
 endef
 $(eval $(call compile_grammar,c-parser,$(C_SRC),parser))
@@ -70,7 +103,7 @@ $(eval $(call compile_grammar,md-inline-scanner,$(MD_INLINE_SRC),scanner))
 $(C_SRC)/parser.c $(NASM_SRC)/parser.c $(MD_SRC)/parser.c $(MD_SRC)/scanner.c $(MD_INLINE_SRC)/parser.c $(MD_INLINE_SRC)/scanner.c:
 	@echo "Missing $@; run 'make deps' or set the grammar source paths/GRAMMAR_LIBS." >&2; exit 1
 
--include $(BUILD_DIR)/skyvim.d $(GRAMMAR_OBJS:.o=.d)
+-include $(BUILD_DIR)/skyvim.d
 
 # Explicit network operation. Existing checkouts are never updated or overwritten.
 deps:
@@ -78,7 +111,7 @@ deps:
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-c" ]; then $(GIT) clone $(if $(strip $(C_REF)),--branch "$(C_REF)") --depth 1 https://github.com/tree-sitter/tree-sitter-c.git "$(DEPS_DIR)/tree-sitter-c"; fi
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-nasm" ]; then $(GIT) clone $(if $(strip $(NASM_REF)),--branch "$(NASM_REF)") --depth 1 https://github.com/naclsn/tree-sitter-nasm.git "$(DEPS_DIR)/tree-sitter-nasm"; fi
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-markdown" ]; then $(GIT) clone $(if $(strip $(MD_REF)),--branch "$(MD_REF)") --depth 1 https://github.com/tree-sitter-grammars/tree-sitter-markdown.git "$(DEPS_DIR)/tree-sitter-markdown"; fi
-	@for f in "$(DEPS_DIR)/tree-sitter-c/src/parser.c" "$(DEPS_DIR)/tree-sitter-nasm/src/parser.c" "$(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown/src/parser.c" "$(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown/src/scanner.c" "$(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown-inline/src/parser.c" "$(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown-inline/src/scanner.c"; do test -f "$$f" || { echo "Missing generated source: $$f" >&2; exit 1; }; done
+	@for f in $(foreach f,$(call grammar_files_in,$(DEPS_DIR)),"$(f)"); do test -f "$$f" || { echo "Missing generated source: $$f" >&2; exit 1; }; done
 
 install: skyvim
 	install -d "$(DESTDIR)$(BINDIR)"
@@ -100,7 +133,7 @@ test-fast: | $(BUILD_DIR)
 	"$(BUILD_DIR)/regression-fast"
 
 clean:
-	rm -f skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" $(addprefix $(BUILD_DIR)/,c-parser.o c-parser.d nasm-parser.o nasm-parser.d md-parser.o md-parser.d md-scanner.o md-scanner.d md-inline-parser.o md-inline-parser.d md-inline-scanner.o md-inline-scanner.d) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
+	rm -f skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" "$(GRAMMAR_CONFIG)" "$(GRAMMAR_CONFIG).tmp" $(GRAMMAR_BUILD_FILES) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
 
 help:
-	@printf '%s\n' 'make deps       Fetch grammar sources (network; no updates)' 'make [-j]       Build skyvim (offline after dependencies are installed)' 'make test       ASan/UBSan regression; stub grammar, three variants' 'make test-fast  Optimized regression; stub grammar' 'make install    Install into PREFIX/bin (default /usr/local/bin)' 'make uninstall  Remove installed executable' 'make clean      Remove build products; keep dependency sources' 'Overrides: CC CFLAGS CPPFLAGS LDFLAGS TS_CFLAGS TS_LIBS GRAMMAR_LIBS PREFIX DESTDIR'
+	@printf '%s\n' 'make deps       Fetch missing grammar sources (network; no updates)' 'make [-j]       Build skyvim offline using .deps or grammars' 'make test       ASan/UBSan regression; stub grammar, three variants' 'make test-fast  Optimized regression; stub grammar' 'make install    Install into PREFIX/bin (default /usr/local/bin)' 'make uninstall  Remove installed executable' 'make clean      Remove build products; keep dependency sources' 'Overrides: DEPS_DIR CC CFLAGS CPPFLAGS LDFLAGS TS_CFLAGS TS_LIBS GRAMMAR_LIBS PREFIX DESTDIR'
