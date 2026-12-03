@@ -5,6 +5,7 @@ cat > .gitignore <<'EOF'
 # 编译目录及可执行文件
 /build/
 /skyvim
+/svim
 
 # C 语言编译产物
 *.o

@@ -6,12 +6,12 @@ English · [简体中文](README.zh-CN.md)
 
 SkyVim is written in C11 and runs on macOS and Linux. It brings modal editing, a live Markdown view with an outline, and a byte editor into one terminal window. Use multiple tabs to move between source files, notes, and binary data.
 
-![SkyVim rendering Markdown with a synchronized outline, task progress, a callout, a table, and Unicode math](docs/screenshots/markdown.png)
+![SkyVim rendering Markdown with colored table borders, a synchronized outline, a callout, and a highlighted code block](docs/screenshots/markdown.png)
 
 ## Highlights
 
 - **Modal editing.** Use Normal, Insert, and Visual modes, with per-buffer undo, incremental search, mouse selection, and terminal paste. The Catppuccin Mocha interface shows file metadata, CPU and RAM usage, and battery status where available.
-- **Markdown workspace.** Switch between source and rendered views, fold headings, follow links and footnotes, and toggle task checkboxes. The outline follows the document, and soft wrap keeps prose within the viewport.
+- **Markdown workspace.** Switch between source and rendered views, fold headings, follow links and footnotes, and toggle task checkboxes. The outline follows the document, and soft wrap keeps prose and table cells within the viewport when the columns fit.
 - **Code highlighting.** Tree-sitter highlights C, NASM, and Markdown. C and NASM also have colored brackets and indentation guides.
 - **HEX editor.** Inspect or change individual bytes, search by byte sequence or text, and switch between ASCII and UTF-8 previews. Larger binaries use paged storage.
 - **File handling.** Text saves preserve LF, CRLF, and the presence of a final newline. SkyVim reloads clean buffers after external changes and alerts you if a modified buffer conflicts with the file on disk.
@@ -33,12 +33,19 @@ git clone https://github.com/JanSky520/skyvim.git
 cd skyvim
 make deps
 make -j4
-./skyvim README.md skyvim.c
+./svim README.md skyvim.c
 ```
 
 `make deps` downloads the generated C, NASM, and Markdown parsers into `.deps/`. The Markdown checkout provides both block and inline parsers. After dependencies are in place, `make` builds offline. If you already have the three grammar checkouts under `grammars/`, build with `make -j4 DEPS_DIR=grammars`.
 
-To install for your user, run `make install PREFIX="$HOME/.local"` and add `$HOME/.local/bin` to your `PATH`. The default prefix is `/usr/local`. To uninstall, run `make uninstall` with the same prefix and permissions used for installation.
+Install the `svim` command to open a file from any directory.
+
+```sh
+make install
+svim README.md
+```
+
+For a local install, `make install` uses `$HOME/.local/bin` if it is on `PATH`. On macOS it then checks whether Homebrew’s bin directory is on `PATH`. The fallback is `/usr/local/bin`, which may require administrator permissions. To choose a user-only location, run `make install PREFIX="$HOME/.local"` and add `$HOME/.local/bin` to `PATH` if needed. Run `make uninstall` with the same `PREFIX` or `BINDIR` you used to install.
 
 <details>
 <summary>Custom builds and icon settings</summary>
@@ -57,7 +64,7 @@ Run `make help` for build targets. Use a clean rebuild after changing compiler f
 
 ## Editing and navigation
 
-Open multiple files on the command line and click their tabs to switch buffers. Use `:edit "path with spaces.md"` to open another file or create it on first save. A bare `skyvim` starts with an empty workspace.
+Open multiple files on the command line and click their tabs to switch buffers. Use `:edit "path with spaces.md"` to open another file or create it on first save. Running `svim` without a filename starts with an empty workspace.
 
 | Keys | Action |
 | --- | --- |
@@ -94,9 +101,17 @@ Open a `.md`, `.markdown`, `.mdown`, or `.mkd` file. Rendered view, soft wrappin
 
 In rendered view, Insert mode reveals the current line’s source while the rest of the document stays rendered. The view supports tables, fenced code, callouts, tasks, links, and footnotes. Common LaTeX expressions such as `$a^2+b^2=c^2$` display as Unicode approximations, with the original Markdown preserved.
 
+Wide table cells wrap within aligned columns. When the window is too narrow to fit all columns, use horizontal scrolling. Fenced code and tables in `:nowrap` mode can also scroll horizontally.
+
+### Image previews
+
+In rendered Markdown, Kitty, Ghostty, and other terminals that answer the [Kitty graphics protocol probe](https://sw.kovidgoyal.net/kitty/graphics-protocol/) display local images under their descriptions. Use one image per source line, for example `![Diagram](assets/diagram.png)`. Reference-style links also work. Relative paths are resolved from the Markdown file's directory.
+
+PNG previews work with the standard build. For JPEG previews, install the libjpeg development package so `pkg-config --exists libjpeg` succeeds, then run `make clean && make`. Previews accept files up to 4 MiB and images up to 16,777,216 pixels. Remote URLs, unavailable files, and terminals without graphics support show the text description. Set `SKYVIM_IMAGES=0` before launching `svim` to use text descriptions everywhere.
+
 ## HEX editor
 
-Open a binary file such as `./skyvim packet.bin`, or enter `:hex` on the current buffer. Use `:text` to return to text view when the file’s contents and size allow it.
+Open a binary file with `svim packet.bin`, or enter `:hex` on the current buffer. Use `:text` to return to text view when the file’s contents and size allow it.
 
 ![HEX editor highlighting a byte-pattern match alongside its address and UTF-8 preview](docs/screenshots/hex.png)
 

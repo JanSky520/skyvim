@@ -3,10 +3,10 @@
 CC ?= cc
 PKG_CONFIG ?= pkg-config
 GIT ?= git
-PREFIX ?= /usr/local
-BINDIR ?= $(PREFIX)/bin
+INSTALL ?= install
 DESTDIR ?=
 BUILD_DIR ?= build
+PROGRAM := svim
 
 # Prefer a complete checkout in .deps, or reuse the older grammars directory.
 # Leave an explicit DEPS_DIR untouched, and use .deps for fresh downloads.
@@ -26,6 +26,11 @@ CFLAGS ?= -O2
 GRAMMAR_CFLAGS ?= -O2
 TS_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags tree-sitter 2>/dev/null)
 TS_LIBS ?= $(shell $(PKG_CONFIG) --libs tree-sitter 2>/dev/null || printf '%s' '-ltree-sitter')
+JPEG_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libjpeg 2>/dev/null)
+JPEG_LIBS ?= $(shell $(PKG_CONFIG) --libs libjpeg 2>/dev/null)
+ifneq ($(strip $(JPEG_LIBS)),)
+  IMAGE_CPPFLAGS := -DSKYVIM_IMAGE_JPEG $(JPEG_CFLAGS)
+endif
 
 # Optional: use four prebuilt grammar libraries instead of compiling sources.
 GRAMMAR_LIBS ?=
@@ -46,6 +51,27 @@ else
   LEAK_CHECK ?= 1
 endif
 
+# Use a user bin directory already on PATH when installing locally. Keep
+# staging installs and explicit prefixes predictable.
+DEFAULT_PREFIX := /usr/local
+ifneq ($(filter install uninstall,$(MAKECMDGOALS)),)
+ifeq ($(strip $(DESTDIR)),)
+ifeq ($(origin PREFIX),undefined)
+  PATH_DIRS := $(subst :, ,$(PATH))
+  ifneq ($(filter $(HOME)/.local/bin,$(PATH_DIRS)),)
+    DEFAULT_PREFIX := $(HOME)/.local
+  else ifeq ($(UNAME_S),Darwin)
+    BREW_PREFIX := $(shell brew --prefix 2>/dev/null)
+    ifneq ($(and $(BREW_PREFIX),$(filter $(BREW_PREFIX)/bin,$(PATH_DIRS))),)
+      DEFAULT_PREFIX := $(BREW_PREFIX)
+    endif
+  endif
+endif
+endif
+endif
+PREFIX ?= $(DEFAULT_PREFIX)
+BINDIR ?= $(PREFIX)/bin
+
 GRAMMAR_OBJECTS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o md-parser.o md-scanner.o md-inline-parser.o md-inline-scanner.o)
 GRAMMAR_BUILD_FILES := $(GRAMMAR_OBJECTS) $(GRAMMAR_OBJECTS:.o=.d)
 ifeq ($(strip $(GRAMMAR_LIBS)),)
@@ -59,7 +85,7 @@ GRAMMAR_CONFIG := $(BUILD_DIR)/grammar-config
 shell_quote = '$(subst ','"'"',$(1))'
 
 .PHONY: all deps check-deps clean install uninstall test test-fast help
-all: skyvim
+all: $(PROGRAM)
 
 # Old .d files can refer to parser sources that moved out of the build.
 # Ignore those dependencies on a configuration change and rebuild their objects.
@@ -69,8 +95,8 @@ else
   .PHONY: $(GRAMMAR_CONFIG)
 endif
 
-skyvim: $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS) $(GRAMMAR_CONFIG)
-	$(CC) $(LDFLAGS) -o "$@" $(filter-out $(GRAMMAR_CONFIG),$^) $(GRAMMAR_LIBS) $(TS_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
+$(PROGRAM): $(BUILD_DIR)/skyvim.o $(GRAMMAR_OBJS) $(GRAMMAR_CONFIG)
+	$(CC) $(LDFLAGS) -o "$@" $(filter-out $(GRAMMAR_CONFIG),$^) $(GRAMMAR_LIBS) $(TS_LIBS) $(JPEG_LIBS) $(PLATFORM_LIBS) $(LDLIBS)
 
 $(GRAMMAR_CONFIG): | $(BUILD_DIR)
 	@printf '%s\n' $(call shell_quote,$(GRAMMAR_CONFIG_VALUE)) > "$@.tmp"
@@ -85,7 +111,7 @@ check-deps:
 	@printf '%s\n' '#include <tree_sitter/api.h>' | $(CC) $(CPPFLAGS) $(TS_CFLAGS) -std=c11 -x c -fsyntax-only - || { echo 'Install the Tree-sitter runtime development headers or set TS_CFLAGS.' >&2; exit 1; }
 
 $(BUILD_DIR)/skyvim.o: skyvim.c | $(BUILD_DIR) check-deps
-	$(CC) $(CPPFLAGS) $(TS_CFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c "$<" -o "$@"
+	$(CC) $(CPPFLAGS) $(TS_CFLAGS) $(IMAGE_CPPFLAGS) $(CFLAGS) -std=c11 -MMD -MP -c "$<" -o "$@"
 
 # Each grammar has its own generated tree_sitter/parser.h. Do not mix include paths.
 define compile_grammar
@@ -113,12 +139,19 @@ deps:
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-markdown" ]; then $(GIT) clone $(if $(strip $(MD_REF)),--branch "$(MD_REF)") --depth 1 https://github.com/tree-sitter-grammars/tree-sitter-markdown.git "$(DEPS_DIR)/tree-sitter-markdown"; fi
 	@for f in $(foreach f,$(call grammar_files_in,$(DEPS_DIR)),"$(f)"); do test -f "$$f" || { echo "Missing generated source: $$f" >&2; exit 1; }; done
 
-install: skyvim
-	install -d "$(DESTDIR)$(BINDIR)"
-	install -m 755 skyvim "$(DESTDIR)$(BINDIR)/skyvim"
+install: $(PROGRAM)
+	$(INSTALL) -d $(call shell_quote,$(DESTDIR)$(BINDIR))
+	$(INSTALL) -m 755 "$(PROGRAM)" $(call shell_quote,$(DESTDIR)$(BINDIR)/$(PROGRAM))
+	@if [ -z $(call shell_quote,$(DESTDIR)) ]; then \
+	  bin=$(call shell_quote,$(BINDIR)); \
+	  case ":$$PATH:" in \
+	    *":$$bin:"*|*":$$bin/:"*) ;; \
+	    *) printf 'Add %s to PATH to run $(PROGRAM) from any directory.\n' "$$bin" ;; \
+	  esac; \
+	fi
 
 uninstall:
-	rm -f "$(DESTDIR)$(BINDIR)/skyvim"
+	$(RM) $(call shell_quote,$(DESTDIR)$(BINDIR)/$(PROGRAM))
 
 # Regression tests intentionally use the repository's Tree-sitter interface stub.
 # No production Tree-sitter library is needed for these targets.
@@ -133,7 +166,7 @@ test-fast: | $(BUILD_DIR)
 	"$(BUILD_DIR)/regression-fast"
 
 clean:
-	rm -f skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" "$(GRAMMAR_CONFIG)" "$(GRAMMAR_CONFIG).tmp" $(GRAMMAR_BUILD_FILES) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
+	$(RM) "$(PROGRAM)" skyvim "$(BUILD_DIR)/skyvim.o" "$(BUILD_DIR)/skyvim.d" "$(GRAMMAR_CONFIG)" "$(GRAMMAR_CONFIG).tmp" $(GRAMMAR_BUILD_FILES) "$(BUILD_DIR)/regression" "$(BUILD_DIR)/regression-fast"
 
 help:
-	@printf '%s\n' 'make deps       Fetch missing grammar sources (network; no updates)' 'make [-j]       Build skyvim offline using .deps or grammars' 'make test       ASan/UBSan regression; stub grammar, three variants' 'make test-fast  Optimized regression; stub grammar' 'make install    Install into PREFIX/bin (default /usr/local/bin)' 'make uninstall  Remove installed executable' 'make clean      Remove build products; keep dependency sources' 'Overrides: DEPS_DIR CC CFLAGS CPPFLAGS LDFLAGS TS_CFLAGS TS_LIBS GRAMMAR_LIBS PREFIX DESTDIR'
+	@printf '%s\n' 'make deps       Fetch missing grammar sources (network; no updates)' 'make [-j]       Build $(PROGRAM) offline using .deps or grammars' 'make test       ASan/UBSan regression; stub grammar, three variants' 'make test-fast  Optimized regression; stub grammar' 'make install    Install $(PROGRAM) into BINDIR' 'make uninstall  Remove $(PROGRAM) from BINDIR' 'make clean      Remove build products; keep dependency sources' 'Overrides: DEPS_DIR CC CFLAGS CPPFLAGS LDFLAGS TS_CFLAGS TS_LIBS GRAMMAR_LIBS PREFIX BINDIR DESTDIR'

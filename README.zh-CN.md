@@ -6,12 +6,12 @@
 
 SkyVim 使用 C11 编写，支持 macOS 和 Linux。它在同一个终端窗口里提供模态编辑、带大纲的 Markdown 实时渲染和单字节编辑。源码、笔记和二进制文件可以同时打开，通过标签栏切换。
 
-![SkyVim 的 Markdown 渲染界面，展示同步大纲、任务进度、提示块、表格和 Unicode 公式](docs/screenshots/markdown.png)
+![SkyVim 的 Markdown 渲染界面，展示彩色表格边框、同步大纲、提示块和语法高亮代码块](docs/screenshots/markdown.png)
 
 ## 主要功能
 
 - **模态编辑。** 提供普通、插入和可视模式，支持各缓冲区独立撤销、即时搜索、鼠标选择和终端粘贴。界面采用 Catppuccin Mocha 配色，状态栏显示文件信息和系统可提供的 CPU、内存及电池状态。
-- **Markdown 工作区。** 可切换源码和渲染视图、折叠标题、跳转链接和脚注，并勾选任务。大纲随正文同步，软换行让段落适应终端宽度。
+- **Markdown 工作区。** 可切换源码和渲染视图、折叠标题、跳转链接和脚注，并勾选任务。大纲随正文同步，软换行让段落和表格单元格适应终端宽度。
 - **代码高亮。** 使用 Tree-sitter 高亮 C、NASM 和 Markdown。C 和 NASM 还支持括号着色和缩进引导线。
 - **十六进制编辑器。** 可查看和修改单字节，按十六进制字节序列或文本搜索，并在 ASCII 和 UTF-8 预览之间切换。较大的二进制文件使用分页存储。
 - **文件处理。** 保存文本时保留 LF、CRLF 和原有的末尾换行状态。检测到外部修改后，自动重载没有未保存编辑的缓冲区，遇到冲突时给出提示。
@@ -33,12 +33,19 @@ git clone https://github.com/JanSky520/skyvim.git
 cd skyvim
 make deps
 make -j4
-./skyvim README.md skyvim.c
+./svim README.md skyvim.c
 ```
 
 `make deps` 将 C、NASM 和 Markdown 的已生成解析器源码下载到 `.deps/`。Markdown 仓库同时提供块级和行内解析器。依赖就绪后，`make` 可离线构建。如果你的三份语法库已经存放在 `grammars/` 下，可以直接运行 `make -j4 DEPS_DIR=grammars`。
 
-仅为当前用户安装时，运行 `make install PREFIX="$HOME/.local"`，并把 `$HOME/.local/bin` 加入 `PATH`。默认安装前缀为 `/usr/local`。卸载时以相同权限运行 `make uninstall`，并沿用安装时的前缀。
+安装后可以在任意目录使用 `svim` 打开文件。
+
+```sh
+make install
+svim README.md
+```
+
+如果 `$HOME/.local/bin` 已在 `PATH` 中，`make install` 优先安装到这里。macOS 上还会检查 Homebrew 的 bin 目录是否在 `PATH` 中。其他情况下使用 `/usr/local/bin`，该目录可能需要管理员权限。也可以用 `make install PREFIX="$HOME/.local"` 指定用户安装目录，并按需把 `$HOME/.local/bin` 加入 `PATH`。卸载时运行 `make uninstall`，并沿用安装时指定的 `PREFIX` 或 `BINDIR`。
 
 <details>
 <summary>自定义构建与图标设置</summary>
@@ -57,7 +64,7 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 ## 编辑与导航
 
-在命令行传入多个文件即可同时打开，点击标签切换缓冲区。用 `:edit "带空格的路径.md"` 打开其他文件，或在第一次保存时创建新文件。直接运行 `skyvim` 会打开空工作区。
+在命令行传入多个文件即可同时打开，点击标签切换缓冲区。用 `:edit "带空格的路径.md"` 打开其他文件，或在第一次保存时创建新文件。直接运行 `svim` 会打开空工作区。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -94,9 +101,17 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 在渲染视图中进入插入模式时，当前编辑行会显示源码，其余行保持渲染。界面支持表格、围栏代码块、提示块、任务列表、链接和脚注。常见 LaTeX 表达式如 `$a^2+b^2=c^2$` 可近似显示为 Unicode 公式，原始 Markdown 会保留。
 
+表格内较长的内容会在各自的单元格内换行，列边框保持对齐。窗口太窄而无法容纳所有列时，可横向滚动。围栏代码块和 `:nowrap` 模式下的表格同样支持横向滚动。
+
+### 图片预览
+
+在 Markdown 渲染视图中，Kitty、Ghostty 等支持 [Kitty 图形协议探测](https://sw.kovidgoyal.net/kitty/graphics-protocol/) 的终端会在图片说明下方显示本地图片。每行写一张图片，例如 `![示意图](assets/diagram.png)`。也支持引用式图片链接，相对路径以 Markdown 文件所在目录为准。
+
+默认构建支持 PNG。需要 JPEG 时，安装 libjpeg 开发包，确认 `pkg-config --exists libjpeg` 成功后运行 `make clean && make`。单张图片的文件大小上限为 4 MiB，像素总数上限为 16,777,216。远程图片、无法读取的文件以及不支持图形的终端会显示文字说明。运行 `SKYVIM_IMAGES=0 svim` 可关闭图片预览。
+
 ## 十六进制编辑器
 
-用 `./skyvim packet.bin` 打开二进制文件，或对当前缓冲区执行 `:hex`。文件内容和大小符合文本模式要求时，可用 `:text` 切回文本视图。
+用 `svim packet.bin` 打开二进制文件，或对当前缓冲区执行 `:hex`。文件内容和大小符合文本模式要求时，可用 `:text` 切回文本视图。
 
 ![HEX 编辑器显示字节地址、匹配字节高亮和 UTF-8 预览](docs/screenshots/hex.png)
 
