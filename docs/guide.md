@@ -1,0 +1,165 @@
+# SkyVim user guide
+
+[Project README](../README.md) · [简体中文](guide.zh-CN.md)
+
+- [Build and install](#build-and-install)
+- [Edit and navigate](#edit-and-navigate)
+- [Write Markdown](#write-markdown)
+- [Preview images](#preview-images)
+- [Use the embedded terminal](#use-the-embedded-terminal)
+- [Inspect and edit binary files](#inspect-and-edit-binary-files)
+
+## Build and install
+
+Install the dependencies listed in the [README](../README.md#build-and-install). Run these commands from the SkyVim directory.
+
+```sh
+pkg-config --modversion tree-sitter
+make deps
+make check-deps
+make -j4
+./svim README.md
+```
+
+Use a UTF-8 locale and a true-color terminal. A [Nerd Font](https://www.nerdfonts.com/) provides the default icons. The `make deps` target fetches the generated C, NASM, and Markdown parsers. Subsequent builds use those files offline. If the parsers are already in the older `grammars/` layout, use `make -j4 DEPS_DIR=grammars`.
+
+### Install to your account
+
+For a local install, `make install` prefers `$HOME/.local/bin` when it is on `PATH`, then the Homebrew bin directory on macOS when it is on `PATH`. The fallback is `/usr/local/bin`. To choose an account-local destination explicitly, use the following commands.
+
+```sh
+make install PREFIX="$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+svim README.md
+```
+
+Add the PATH line to your shell startup file to use it in later sessions. Run `make uninstall` with the same `PREFIX` or `BINDIR` you used for installation.
+
+### Build against a newer local Tree-sitter
+
+Some distributions ship a Tree-sitter runtime older than 0.25. If your version check reports an older release, you can build a compatible runtime as a static library next to the SkyVim checkout. [Debian package details](https://packages.debian.org/trixie/libtree-sitter-dev) · [Tree-sitter 0.26.7](https://github.com/tree-sitter/tree-sitter/releases/tag/v0.26.7)
+
+Run these commands from the SkyVim directory. Keep the exported settings for subsequent `make` or `make install` invocations in that directory.
+
+```sh
+git clone --branch v0.26.7 --depth 1 https://github.com/tree-sitter/tree-sitter.git ../tree-sitter-0.26.7
+make -C ../tree-sitter-0.26.7 -j4 libtree-sitter.a
+
+export TS_CFLAGS=-I../tree-sitter-0.26.7/lib/include
+export TS_LIBS=../tree-sitter-0.26.7/libtree-sitter.a
+make deps
+make -j4
+```
+
+### JPEG and display options
+
+| Option | How to enable it |
+| --- | --- |
+| JPEG previews | Install the libjpeg development package. Use `brew install jpeg-turbo` on macOS, `sudo pacman -S libjpeg-turbo` on Arch, `sudo apt install libjpeg-dev` on Debian or Ubuntu, or `apk add libjpeg-turbo-dev` on Alpine. Check with `pkg-config --exists libjpeg`, then rebuild with `make -j4`. |
+| Plain text icons | Rebuild with `CPPFLAGS` as shown below. |
+| Icons that occupy two terminal cells | Set the relevant compile-time icon widths to 2, such as `-DNERD_FILE_ICON_WIDTH=2` or `-DNERD_MARKDOWN_ICON_WIDTH=2`. |
+
+```sh
+make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0 -DNERD_BATTERY_ICONS=0'
+```
+
+For a custom grammar checkout, set `DEPS_DIR` or the individual `C_SRC`, `NASM_SRC`, `MD_SRC`, and `MD_INLINE_SRC` paths. Use `GRAMMAR_LIBS` to link prebuilt libraries for all four grammar entry points. On fresh checkouts, `C_REF`, `NASM_REF`, and `MD_REF` select the branches or tags used by `make deps`. Markdown defaults to `split_parser`. Use `make help` to see the build targets and overrides.
+
+## Edit and navigate
+
+Running `svim` with no arguments opens an empty workspace. Pass several paths to open them as tabs. Inside SkyVim, enter `:edit "notes with spaces.md"` to open a file. Saving a new buffer creates its file.
+
+### Edit a file
+
+1. Move with `h`, `j`, `k`, `l`, the arrow keys, or the mouse. Use Page Up and Page Down to move by a page.
+2. Press `i` to insert at the cursor, `a` to append after it, or `o` to open a line below. Use your terminal's paste shortcut while in Insert mode.
+3. Press `Esc` to return to Normal mode. Use `x` to delete a character, `dd` to delete a line, or `u` to undo.
+4. Enter `:write` or press `Space w` to save. Enter `:close` to close a tab, or `:quit` or `Space q` to exit. Use `:close!` and `:quit!` to discard unsaved edits.
+
+Press `v` and move the cursor to select text, or drag with the mouse. In Visual mode, `y` copies and `x` deletes and copies the selection. Copy uses `pbcopy` on macOS or an available `wl-copy`, `xclip`, or `xsel` on Linux.
+
+Text saves preserve LF, CRLF, and whether the file ends in a newline. SkyVim reloads clean buffers after external changes. If a buffer has unsaved edits, it reports the conflict and keeps the local edits.
+
+### Search and discover commands
+
+- Press `/`, enter a search term, and press Enter. Matches update while you type. Use `n` or `N` to move forward or backward through the matches.
+- Press `:` to open the command prompt. Use Tab for completion and Esc to cancel.
+- In Normal mode, press `Space` or `d` and pause briefly for **Which-key**. Use `Space k` or `:help-keys` for shortcuts, and `Space c` or `:help-commands` for commands. Use arrows or the mouse wheel to turn pages, and `q` or Esc to close the panel.
+
+![Which-key over a NASM source file](screenshots/which-key.png)
+
+Language-aware highlighting covers C (`.c`, `.h`), NASM (`.asm`, `.nasm`, `.inc`), and Markdown. The default Tree-sitter parsing limit is 4 MiB.
+
+## Write Markdown
+
+Open a `.md`, `.markdown`, `.mdown`, or `.mkd` file. Rendered view, soft wrap, and the outline are enabled by default. The outline appears at 72 columns or wider. Switching to Insert mode reveals the current line's source while keeping the rest rendered.
+
+### Navigate and organize
+
+| Key or command | Action |
+| --- | --- |
+| `s` | Switch between source and rendered views. |
+| `Tab` | Fold or unfold a heading, or advance to the next table cell. |
+| `Ctrl+G` | In Normal mode or the terminal, cycle through the visible document, outline, and terminal. |
+| `j` / `k`, `Tab`, Enter, Esc in the outline | Select a heading, fold it, jump to it, or return to the document. |
+| `Space Space` | Toggle the task checkbox on the current line. |
+| Enter / `:follow` / `:footnote` | Follow a link or navigate between a footnote and its definition. |
+| `:back` / `:footback` | Return from a link jump or footnote jump. |
+| `:outline` / `:wrap` / `:nowrap` | Toggle the outline or control display-only wrapping. |
+| `:tablefmt` / `:mdstats` / `:linkcheck` | Align the current table's source, show document statistics, or check the link under the cursor. |
+| `:mdext` | Toggle extra Markdown rendering. |
+
+Wrapped lists and quotes keep their continuation lines aligned with the content. Tables wrap text within aligned columns. Use horizontal scrolling for very narrow tables, long code lines, or tables with soft wrap disabled.
+
+### Format a selection
+
+Press `v` on Markdown prose, select the text, and enter a formatting shortcut. Repeating a shortcut toggles the formatting on a matching selection. Link and footnote actions use a selection on one line.
+
+| Shortcut | Format |
+| --- | --- |
+| `Space m b` | Bold |
+| `Space m i` | Italic |
+| `Space m s` | Strikethrough |
+| `Space m h` | Highlight |
+| `Space m c` | Inline code |
+| `Space m l` | Link. Enter the destination when prompted. |
+| `Space m f` | Footnote. The selected text becomes the definition at the end of the file. |
+| `Space m e` | Inline math |
+
+The renderer supports fenced code, callouts such as `> [!TIP]`, task lists, links, footnotes, and common math such as `$a^2+b^2=c^2$`. Some math displays as Unicode approximations. Extra rendering also covers forms such as `H~2~O`, `x^2^`, `:rocket:`, `++underlined++`, `<mark>highlighted</mark>`, HTML comments, details blocks, and definition lists. These display transformations preserve the Markdown source.
+
+## Preview images
+
+Use Kitty, Ghostty, or another terminal that answers the graphics capability probe. [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+
+- **Open a file directly.** Run `svim "diagram.png"` or `svim "photo.jpg"`. The read-only preview fits the body pane and follows window resizing. Use `:hex` to see the bytes and `:image` to return to the preview. Terminals without graphics support open the image in HEX view.
+- **Embed an image in Markdown.** Write `![Diagram](assets/diagram.png)` on its own line. Reference-style image links also work. Paths are relative to the Markdown file. Remote or unavailable images and terminals without graphics support show the text description.
+- The default build supports PNG. JPEG needs a build with libjpeg. Previews accept up to 4 MiB per file and 16,777,216 pixels. Launch with `SKYVIM_IMAGES=0 svim diagram.png` to disable graphics.
+
+## Use the embedded terminal
+
+1. Open a document or code file, then press `Ctrl+/` or enter `:terminal`. The pane opens beneath the body, above the status bar. The outline remains beside both panes. The shell starts in the directory where you launched `svim`.
+2. Run shell commands as usual. For example, from a directory with `hello.c`, run `clang -Wall -Wextra hello.c -o hello`, then `./hello`.
+3. Click a pane or use `Ctrl+G` to switch focus. Scroll over the terminal to read its history. Typing in the terminal returns to the live output.
+4. Press `Ctrl+/` again to hide the terminal and keep the session running. Run `exit` inside the shell to end the session.
+
+Use `:terminal bash` or `:terminal zsh` to choose the shell when starting a session. If another shell is already active, exit it before selecting a different one. Scrollback keeps up to 2048 lines within an 8 MiB memory limit.
+
+## Inspect and edit binary files
+
+Open a binary with `svim packet.bin` or switch the current file to HEX view with `:hex`. Use `:text` to switch back when the contents can be represented as text.
+
+| Key or command | Action |
+| --- | --- |
+| `h` `j` `k` `l` or arrow keys | Move between bytes and rows. |
+| `i` followed by two hex digits | Replace a byte. Backspace clears a pending first digit, and Esc leaves byte editing. |
+| `x` / `u` | Delete a byte or undo an edit from HEX browse mode. |
+| `/de ad be ef` | Search for a hexadecimal byte sequence. Press Enter to accept. |
+| `//channel` | Search for the bytes of a text string. Press Enter to accept. |
+| `n` / `N` | Move to the next or previous match. |
+| `s` | Toggle the ASCII and UTF-8 previews. |
+| `:write` | Save the changes. |
+
+By default, binaries of 16 MiB or larger use paged storage.
+
+SkyVim is released under the [MIT License](../LICENSE). The color palette is inspired by [Catppuccin Mocha](https://github.com/catppuccin/catppuccin).
