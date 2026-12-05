@@ -56,6 +56,8 @@ extern const TSLanguage *tree_sitter_c(void);
 extern const TSLanguage *tree_sitter_nasm(void);
 extern const TSLanguage *tree_sitter_markdown(void);
 extern const TSLanguage *tree_sitter_markdown_inline(void);
+extern const TSLanguage *tree_sitter_html(void);
+extern const TSLanguage *tree_sitter_css(void);
 
 #ifndef INDENT_GUIDES
 #define INDENT_GUIDES 1
@@ -76,7 +78,10 @@ extern const TSLanguage *tree_sitter_markdown_inline(void);
 #error "MOUSE_SCROLL_COLUMNS must be between 1 and 1024"
 #endif
 #define FRAME_INTERVAL_MS 16
+#define HTML_PREVIEW_BYTES (256u * 1024u)
+#define HTML_EDIT_PREVIEW_DELAY_MS 80
 #define GUIDE_FRAME_INTERVAL_MS 8
+#define SEARCH_SLICE_MS 3
 #define SYNTAX_SLICE_MS 5
 #define SYNTAX_EDIT_SLICE_MS 12
 #define SYNTAX_RESUME_DELAY_MS 8
@@ -234,6 +239,9 @@ enum editorMode {
     X(QUIT, "quit", "Quit safely") \
     X(HEX, "hex", "Switch to hex view") \
     X(IMAGE, "image", "Preview the current image file") \
+    X(IMAGE_ZOOM_IN, "image-zoom-in", "Zoom in on the image preview") \
+    X(IMAGE_ZOOM_OUT, "image-zoom-out", "Zoom out of the image preview") \
+    X(IMAGE_INFO, "image-info", "Toggle image file information") \
     X(TEXT, "text", "Switch to text view") \
     X(EDIT, "edit", "Open file: edit <path>") \
     X(CLOSE, "close", "Close current buffer") \
@@ -268,7 +276,8 @@ enum editorMode {
     X(HEX_SEARCH_TEXT, "hex-search-text", "Search for text bytes in HEX view") \
     X(SEARCH_NEXT, "search-next", "Go to next match") \
     X(SEARCH_PREV, "search-prev", "Go to previous match") \
-    X(SOURCE, "source", "Toggle Markdown source or HEX UTF-8 preview") \
+    X(SOURCE, "source", "Toggle rendered view or source") \
+    X(HTML_PREVIEW, "html-preview", "Toggle HTML preview") \
     X(FOLD, "fold", "Toggle fold or move to next table cell") \
     X(ACCEPT, "accept", "Accept current input or follow Markdown resource") \
     X(NEWLINE, "newline", "Insert a newline with indentation") \
@@ -331,7 +340,9 @@ enum syntaxLanguage {
     SYNTAX_NONE,
     SYNTAX_C,
     SYNTAX_NASM,
-    SYNTAX_MARKDOWN
+    SYNTAX_MARKDOWN,
+    SYNTAX_HTML,
+    SYNTAX_CSS
 };
 
 enum editorHighlight {
@@ -414,9 +425,21 @@ typedef struct markdownTableWrap {
 } markdownTableWrap;
 
 typedef struct markdownCheckpoint { int x, rx, previous; size_t op; } markdownCheckpoint;
+typedef struct imageMetadata {
+    unsigned width, height, depth;
+    const char *colorModel;
+} imageMetadata;
+typedef struct imageFileDetails {
+    unsigned dpiX, dpiY, orientation, iso;
+    unsigned shutterNumerator, shutterDenominator;
+    double aperture, focalLength;
+    const char *scan, *transparency;
+    char make[48], model[64], captured[24];
+} imageFileDetails;
 typedef struct markdownImage {
     struct stat file;
     unsigned width, height;
+    imageMetadata metadata;
     int format, failed;
     char path[];
 } markdownImage;
@@ -627,11 +650,20 @@ typedef struct editorConfig {
     int previousMatchY, previousMatchX;
     int searchStartY, searchStartX;
     int searchStartRowoff, searchStartColoff;
+    int searchStartWrapTop,searchStartWrapWidth,searchStartWrapRendered,searchStartWrapImage;
+    uint64_t searchStartWrapRevision;
+    int searchCenterPending;
     int searchChanged;
-    struct {int active,first,y,x,direction,inclusive,offset,hit;int64_t step;uint64_t revision;} textSearchJob;
+    struct {int active,row,y,x,direction,inclusive,overlap,offset,hit;int64_t step;uint64_t revision;} textSearchJob;
     int hexView;
+    struct htmlPreview *htmlPreview;
+    int htmlSourceView, htmlPreviewTop, htmlPositioned;
+    int64_t htmlRenderAt;
     markdownImage *fileImage;
     int fileImageChecked, fileImageHidden;
+    int fileImageZoom, fileImagePanX, fileImagePanY;
+    int fileImageInfoHidden, fileImageInfoFocus, fileImageInfoDirty, fileImageInfoTop, fileImageInfoMaxTop;
+    imageFileDetails fileImageDetails;
     unsigned char *hexData;
     hexStorage *hexPaged;
     size_t hexLen, hexCapacity;
@@ -665,7 +697,6 @@ typedef struct editorConfig {
     int syntaxParseDirty;
     int64_t syntaxResumeAt;
     int syntaxPaintDirty;
-    int syntaxPreview;
     int syntaxPaintFirst, syntaxPaintEnd;
     int syntaxCacheFirst, syntaxCacheEnd;
     int *mdPaintRows; size_t mdPaintCount,mdPaintCapacity;
@@ -714,6 +745,27 @@ typedef struct abuf {
     size_t cap;
 } abuf;
 
+typedef struct htmlPreviewCell {
+    TSPoint source;
+    int column;
+    size_t byte;
+} htmlPreviewCell;
+
+typedef struct htmlPreviewLine {
+    abuf paint;
+    size_t first, end, prefix;
+    int firstSource, lastSource, leading;
+} htmlPreviewLine;
+
+typedef struct htmlPreview {
+    htmlPreviewLine *lines;
+    size_t count, capacity;
+    htmlPreviewCell *cells;
+    size_t cellCount, cellCapacity;
+    int width, sourceRows, limited;
+    uint64_t revision;
+} htmlPreview;
+
 typedef struct editorGlobal {
     struct termios orig_termios;
     int screenrows;
@@ -733,6 +785,9 @@ typedef struct editorGlobal {
 static TSQuery *sharedCQuery, *sharedBracketQuery;
 static TSQuery *sharedNasmQuery, *sharedNasmBracketQuery;
 static TSQuery *sharedMarkdownQuery, *sharedMarkdownInlineQuery;
+static TSQuery *sharedHtmlQuery, *sharedCssQuery;
+static TSParser *sharedHtmlCssParser;
+static TSQueryCursor *sharedHtmlCssCursor;
 static TSParser *sharedMarkdownInlineParser;
 static TSParser *sharedMarkdownCodeParsers[2];
 static TSQueryCursor *sharedMarkdownCodeCursor;
@@ -765,11 +820,16 @@ static editorConfig *markdownDrawnBuffer;
 static int markdownDrawnMode, markdownDrawnFocus, markdownDrawnRowoff, markdownDrawnColoff;
 static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t added, TSPoint oldEnd, TSPoint newEnd);
 static int editorSyntaxContext(void);
+static int editorSyntaxRainbowEnabled(void);
+static void editorBuildHtmlPreview(int width);
+static void editorFreeHtmlPreview(void);
+static int editorHtmlRendered(void);
 static int editorMarkdownPairContext(int *context, int *nasm);
 static int editorFindBracketMate(int y, int x, TSPoint *mate);
 static void editorFreeBuffer(void);
 static void editorSyntaxResetTree(void);
 static void editorSyntaxParse(void);
+static void editorWrapInvalidateRow(editorConfig *buffer, int y, int column);
 static void initEditor(void);
 static int editorEditBuffer(const char *name);
 static int editorEditExistingPath(const char *name);
@@ -792,6 +852,7 @@ static int editorTerminalLayout(void);
 static int editorTerminalFocused(void);
 static int editorTerminalDividerRow(void);
 static void editorOutlineBlur(void);
+static void editorFileImageInfoBlur(void);
 static char terminalKeySequence[20];
 static unsigned char inputBuffer[4096];
 static size_t inputPos = 0;
@@ -1691,21 +1752,25 @@ static void navigationAdvanceRevision(editorConfig *buffer){
     for(size_t i=0;i<mdJumpCount;i++)if(mdJumps[i].id==buffer->navigationId&&!mdJumps[i].hex)mdJumps[i].revision=buffer->mdRevision;
     if(buffer->mdFootBackValid)buffer->mdFootBackRevision=buffer->mdRevision;
 }
-static void markdownInvalidateRowLayout(editorConfig *buffer,int y){
+static void markdownInvalidateRowLayout(editorConfig *buffer,int y,int column){
     for(unsigned i=0;i<MD_TABLE_CACHE_SLOTS;i++){
         markdownTableMetrics *m=&buffer->mdTables[i];if(!m->valid)continue;
         if(y>=m->first-1 && y<=m->end)m->valid=0;
         else m->revision=buffer->mdRevision;
     }
-    if(y>=0&&y<buffer->numrows)buffer->row[y].wrapStamp=0;
+    if(y>=0&&y<buffer->numrows)editorWrapInvalidateRow(buffer,y,column);
     if(y>=0&&y<buffer->numrows&&buffer->row[y].mdPaint)
         editorMarkdownResetCheckpoints(buffer->row[y].mdPaint);
 }
-static void documentInvalidate(editorConfig *buffer,int y,int structural){
+static void documentInvalidate(editorConfig *buffer,int y,int structural,int column){
     markdownInvalidateFoldView(buffer);
     buffer->mdRevision++;
+    if (buffer->syntaxLanguage==SYNTAX_HTML && buffer->htmlPreview) {
+        if (structural) buffer->htmlPreview->sourceRows=-1;
+        buffer->htmlRenderAt=buffer->mode==MODE_INSERT && !structural ? editorNowMs()+HTML_EDIT_PREVIEW_DELAY_MS : 0;
+    }
     navigationAdvanceRevision(buffer);
-    markdownInvalidateRowLayout(buffer,y);
+    markdownInvalidateRowLayout(buffer,y,column);
     rendererMarkRows(buffer,y,structural);
 }
 
@@ -1735,6 +1800,25 @@ static void undoBeforeTextChange(const editorChange *change){
     default:break;
     }
 }
+/* Keep cached code colors in source-byte coordinates until a new tree is ready. */
+static void editorCodeColorsEdit(erow *row, int x, int removed, int added) {
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN || !row->hl) return;
+    int suffix = row->size - x - removed;
+    size_t size = (size_t)x + (size_t)added + (size_t)suffix;
+    if (row->hlSize != row->size || size > SYNTAX_MAX_BYTES) {
+        if (row->hlSize > x) row->hlSize = x;
+        return;
+    }
+    if (size > row->hlCapacity) {
+        row->hlCapacity = editorGrowCapacity(row->hlCapacity, size);
+        row->hl = xrealloc(row->hl, row->hlCapacity);
+    }
+    if (added != removed)
+        memmove(row->hl + x + added, row->hl + x + removed, (size_t)suffix);
+    if (added) memset(row->hl + x, HL_NORMAL, (size_t)added);
+    row->hlSize = (int)size;
+}
+
 static void syntaxBeforeTextChange(const editorChange *change){
     if(!E.parser)return;
     int y=change->row,x=change->column,removed=change->removedLen,added=change->insertedLen;
@@ -1742,8 +1826,11 @@ static void syntaxBeforeTextChange(const editorChange *change){
         (uint32_t)added+(change->kind==CHANGE_INSERT_ROW),
         (TSPoint){(uint32_t)y+(change->kind==CHANGE_DELETE_ROW),0},
         (TSPoint){(uint32_t)y+(change->kind==CHANGE_INSERT_ROW),0});
-    else editorSyntaxBeforeEdit(y,x,(uint32_t)removed,(uint32_t)added,
-        (TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)removed},(TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)added});
+    else {
+        editorCodeColorsEdit(&E.row[y], x, removed, added);
+        editorSyntaxBeforeEdit(y,x,(uint32_t)removed,(uint32_t)added,
+            (TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)removed},(TSPoint){(uint32_t)y,(uint32_t)x+(uint32_t)added});
+    }
 }
 /* A very narrow fast path: plain short body lines, no delimiters or
  * indentation changes. Reuse indexes only after the parser confirms there
@@ -1772,12 +1859,28 @@ static void editorChangeBegin(const editorChange *change){
     int y=change->row,structural=change->kind!=CHANGE_INLINE;
     if(structural)documentRowsChanged(activeBuffer,y,change->kind==CHANGE_DELETE_ROW,change->kind==CHANGE_INSERT_ROW);
     else if(change->undoKind!=UNDO_BYTE_RESTORE) navigationInlineChanged(activeBuffer,y,change->column,change->removedLen,change->insertedLen);
-    if(structural)documentInvalidate(activeBuffer,y,1);
+    if(structural)documentInvalidate(activeBuffer,y,1,0);
     undoBeforeTextChange(change);
     syntaxBeforeTextChange(change);
-    if(!structural)documentInvalidate(activeBuffer,y,0);
+    if(!structural)documentInvalidate(activeBuffer,y,0,change->column);
     if(keepMath)E.mdMathRevision=E.mdRevision;
 }
+static size_t bufferPrintableAsciiPrefix(const char *s, size_t n) {
+    const uint64_t high=UINT64_C(0x8080808080808080);
+    const uint64_t spaces=UINT64_C(0x2020202020202020);
+    const uint64_t ones=UINT64_C(0x0101010101010101);
+    size_t used=0;
+    while(n-used>=sizeof(uint64_t)){
+        uint64_t word;
+        memcpy(&word,s+used,sizeof(word));
+        /* Isolate each byte's tests for high bits, controls and DEL. */
+        if((word&high)||(((word|high)-spaces)&high)!=high||((word+ones)&high))break;
+        used+=sizeof(word);
+    }
+    while(used<n&&(unsigned char)s[used]>=32&&(unsigned char)s[used]<127)used++;
+    return used;
+}
+
 /* Row bookkeeping has no navigation, undo or layout side effects. */
 static void bufferUpdateRow(editorConfig *buffer, erow *row) {
     row->wrapStamp=0;
@@ -1794,7 +1897,7 @@ static void bufferUpdateRow(editorConfig *buffer, erow *row) {
     row->nonPrintable=row->multibyte=0;
     for (int j = 0; j < row->size;) {
         unsigned char ch = (unsigned char)row->chars[j];
-        if (ch >= 32 && ch < 127) { j++; continue; }
+        if (ch >= 32 && ch < 127) { j+=(int)bufferPrintableAsciiPrefix(row->chars+j,(size_t)(row->size-j)); continue; }
         row->simpleAscii = 0;
         int cp;
         int n = utf8Decode(row->chars + j, row->size - j, &cp);
@@ -1813,7 +1916,7 @@ static int bufferScanValidText(const char *s, size_t n, int requireText,
     size_t controls = 0, unicode = 0;
     for (size_t i = 0; i < n;) {
         unsigned char c = (unsigned char)s[i];
-        if (c >= 32 && c < 127) { i++; continue; }
+        if (c >= 32 && c < 127) { i+=bufferPrintableAsciiPrefix(s+i,n-i); continue; }
         int cp, k = utf8Decode(s + i, n - i > 4 ? 4 : (int)(n - i), &cp);
         if (cp < 0 || (requireText && ((cp < 32 && cp != '\t' && cp != '\n' && cp != '\r') ||
                                       (cp >= 127 && cp <= 159)))) return 0;
@@ -2830,7 +2933,7 @@ static int editorLoadText(int fd) {
     free(line);
     if (result) editorDiscardLoadedRows();
     E.loadingRows=0;
-    documentInvalidate(activeBuffer,0,1);
+    documentInvalidate(activeBuffer,0,1,0);
     errno = err;
     return result;
 }
@@ -3079,6 +3182,25 @@ static void abAppend(abuf *ab, const char *str, size_t len) {
     ab->len += len;
 }
 
+static const char htmlHighlightQuery[] =
+    "[(tag_name) (erroneous_end_tag_name)] @keyword\n"
+    "(attribute_name) @property\n"
+    "(attribute_value) @string\n"
+    "[(entity) (doctype)] @constant\n"
+    "(comment) @comment\n"
+    "(style_element (raw_text) @css)\n"
+    "[\"<\" \">\" \"</\" \"/>\"] @operator\n";
+
+static const char cssHighlightQuery[] =
+    "[(tag_name) (universal_selector)] @type\n"
+    "[(class_name) (id_name) (attribute_name) (property_name) (feature_name)] @property\n"
+    "[(at_keyword) (important) \"@media\" \"@import\" \"@supports\" \"@keyframes\"] @keyword\n"
+    "[(string_value) (color_value)] @string\n"
+    "[(integer_value) (float_value)] @number\n"
+    "(function_name) @function\n"
+    "(comment) @comment\n"
+    "[\"{\" \"}\" \":\" \";\" \",\" \">\"] @operator\n";
+
 static const char cHighlightQuery[] =
     "[\"(\" \")\" \"[\" \"]\" \"{\" \"}\"] @bracket\n"
     "(comment) @comment\n"
@@ -3260,7 +3382,6 @@ static void editorSyntaxClear(void) {
         int y=E.mdPaintRows[i];if(y>=0&&y<E.numrows){editorFreeRowHighlights(&E.row[y]);E.row[y].mdCacheTracked=0;}
     }
     E.mdPaintCount=0;
-    E.syntaxPreview=0;
 }
 
 static void editorMarkdownTrackPaint(erow *row){
@@ -3302,7 +3423,6 @@ static void syntaxReclaimBufferPaint(editorConfig *buffer){
     }
     free(buffer->mdPaintRows);buffer->mdPaintRows=NULL;buffer->mdPaintCount=buffer->mdPaintCapacity=0;
     buffer->syntaxCacheFirst=buffer->syntaxCacheEnd=0;buffer->syntaxPaintDirty=1;
-    buffer->syntaxPreview=0;
 }
 static void syntaxReclaimInactivePaint(void){
     size_t total=syntaxPaintCacheBytes(activeBuffer);
@@ -3322,7 +3442,7 @@ static void editorBracketScanReset(void) {
 static void editorSyntaxResetTree(void) {
     editorBracketScanReset();
     if (E.syntaxResumeAt) ts_parser_reset(E.parser);
-    E.syntaxResumeAt = 0; E.mdStableCandidate = 0; E.syntaxPreview = 0;
+    E.syntaxResumeAt = 0; E.mdStableCandidate = 0;
     memset(E.mdTables, 0, sizeof(E.mdTables));
     editorMarkdownClearCache();
     if (E.syntaxTree) ts_tree_delete(E.syntaxTree);
@@ -3430,7 +3550,7 @@ static void editorSyntaxBeforeEdit(int y, int x, uint32_t removed, uint32_t adde
     }
     E.syntaxParseDirty = E.syntaxPaintDirty = 1;
     int delta = (int)newEnd.row - (int)oldEnd.row;
-    editorBracketEdit(y, oldEnd, newEnd, delta);
+    if (editorSyntaxRainbowEnabled()) editorBracketEdit(y, oldEnd, newEnd, delta);
     if (delta && y < E.syntaxCacheEnd) {
         if (y < E.syntaxCacheFirst) E.syntaxCacheFirst = y;
         if (delta > 0 && E.syntaxCacheEnd <= INT_MAX - delta) E.syntaxCacheEnd += delta;
@@ -3511,6 +3631,16 @@ static int editorInitTreeSitter(void) {
         language = tree_sitter_c();
         shared = &sharedCQuery;
         query = cHighlightQuery;
+    } else if (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm")) {
+        E.syntaxLanguage = SYNTAX_HTML;
+        language = tree_sitter_html();
+        shared = &sharedHtmlQuery;
+        query = htmlHighlightQuery;
+    } else if (!strcasecmp(ext, ".css")) {
+        E.syntaxLanguage = SYNTAX_CSS;
+        language = tree_sitter_css();
+        shared = &sharedCssQuery;
+        query = cssHighlightQuery;
     } else return 0;
     E.parser = ts_parser_new();
     if (!E.parser || !ts_parser_set_language(E.parser, language)) {
@@ -3788,19 +3918,20 @@ static void editorSyntaxParse(void) {
     if (budget > SKYVIM_PARSE_BUDGET_MS) budget = SKYVIM_PARSE_BUDGET_MS;
     TSTree *tree = editorParseWithBudget(E.parser, base, input, budget, 1);
     if (!tree) {
-        if (E.syntaxTree) {
-            /* Keep the edited tree for incremental parsing only. Drawing and
-               syntax-sensitive commands must never use its stale captures. */
+        if (E.syntaxTree && E.syntaxLanguage == SYNTAX_MARKDOWN) {
+            /* Markdown folds and virtual decorations depend on the new tree. */
             markdownInvalidateFoldView(activeBuffer);
             editorSyntaxClear();
             screenChanged = 1;
         }
+        /* The edited tree is only the next parser input. Code drawing can
+           keep the byte colors it has already painted while parsing catches up. */
         E.syntaxTree = NULL;
         E.syntaxParseBase = base;
         E.syntaxResumeAt = editorNowMs() + SYNTAX_RESUME_DELAY_MS;
         return;
     }
-    int checkBrackets = E.syntaxLanguage != SYNTAX_MARKDOWN && E.syntaxBracketsDirty &&
+    int checkBrackets = editorSyntaxRainbowEnabled() && E.syntaxBracketsDirty &&
                         E.bracketDirtyEnd != INT_MAX;
     int checkIndexes = E.mdStableCandidate && !ts_node_has_error(ts_tree_root_node(tree));
     if (base && (checkBrackets || checkIndexes)) {
@@ -3976,8 +4107,12 @@ static void editorBracketScan(int synchronous) {
     scan->resumeAt = editorNowMs() + SYNTAX_RESUME_DELAY_MS;
 }
 
+static int editorSyntaxRainbowEnabled(void) {
+    return E.syntaxLanguage == SYNTAX_C || E.syntaxLanguage == SYNTAX_NASM;
+}
+
 static void editorRainbowBrackets(int synchronous) {
-    if (!E.syntaxBracketsDirty || !E.syntaxTree || E.syntaxLanguage == SYNTAX_MARKDOWN) return;
+    if (!E.syntaxBracketsDirty || !E.syntaxTree || !editorSyntaxRainbowEnabled()) return;
     if (E.bracketDirtyEnd == INT_MAX && (E.bracketScan.active || E.bracketScan.resumeAt || E.syntaxBytes > SYNTAX_PREVIEW_BYTES)) {
         editorBracketScan(synchronous);
         return;
@@ -5590,6 +5725,41 @@ static int editorMarkdownToggleFold(void) {
     return 1;
 }
 
+static void editorPaintHtmlCss(TSNode node, int64_t deadline) {
+    TSRange range={.start_byte=ts_node_start_byte(node),.end_byte=ts_node_end_byte(node),
+        .start_point=ts_node_start_point(node),.end_point=ts_node_end_point(node)};
+    if (range.end_byte-range.start_byte>16384 || editorNowMs()>=deadline) return;
+    if (!sharedCssQuery) {
+        TSQueryError error;
+        uint32_t offset;
+        sharedCssQuery=ts_query_new(tree_sitter_css(),cssHighlightQuery,sizeof(cssHighlightQuery)-1,&offset,&error);
+    }
+    if (!sharedHtmlCssParser) {
+        TSParser *parser=ts_parser_new();
+        if (parser && ts_parser_set_language(parser,tree_sitter_css())) sharedHtmlCssParser=parser;
+        else if (parser) ts_parser_delete(parser);
+    }
+    if (!sharedHtmlCssCursor) sharedHtmlCssCursor=ts_query_cursor_new();
+    int64_t remaining=deadline-editorNowMs();
+    if (remaining<=0 || !sharedCssQuery || !sharedHtmlCssParser || !sharedHtmlCssCursor ||
+        !ts_parser_set_included_ranges(sharedHtmlCssParser,&range,1)) return;
+    TSInput input={.payload=activeBuffer,.read=editorSyntaxRead,.encoding=TSInputEncodingUTF8};
+    TSTree *css=editorParseWithBudget(sharedHtmlCssParser,NULL,input,(int)remaining,0);
+    if (!css) return;
+    TSQueryCursor *cursor=sharedHtmlCssCursor;
+    ts_query_cursor_set_point_range(cursor,(TSPoint){(uint32_t)E.syntaxPaintFirst,0},(TSPoint){(uint32_t)E.syntaxPaintEnd,0});
+    ts_query_cursor_exec(cursor,sharedCssQuery,ts_tree_root_node(css));
+    TSQueryMatch match;
+    while (editorNowMs()<deadline && ts_query_cursor_next_match(cursor,&match))
+        for (uint16_t i=0;i<match.capture_count;i++) {
+            TSQueryCapture cap=match.captures[i];
+            uint32_t length;
+            const char *name=ts_query_capture_name_for_id(sharedCssQuery,cap.index,&length);
+            editorSyntaxPaint(cap.node,editorSyntaxType(name,length));
+        }
+    ts_tree_delete(css);
+}
+
 static void editorPaintCode(TSNode root, int first, int end, int preview) {
     /* Keep the old visible colors so a local edit can repaint just the rows
        it affects, including other rows reached by a changed comment/string. */
@@ -5617,12 +5787,18 @@ static void editorPaintCode(TSNode root, int first, int end, int preview) {
                                            (TSPoint){(uint32_t)E.syntaxPaintEnd, 0});
     ts_query_cursor_exec(cursor, E.query, root);
     TSQueryMatch match;
+    int64_t cssDeadline=0;
     while (ts_query_cursor_next_match(cursor, &match)) {
         for (uint16_t i = 0; i < match.capture_count; i++) {
             TSQueryCapture cap = match.captures[i];
             uint32_t len = 0;
             const char *name = ts_query_capture_name_for_id(E.query, cap.index, &len);
-            if (E.syntaxLanguage == SYNTAX_NASM && len == 9 && !memcmp(name, "directive", 9))
+            if (E.syntaxLanguage==SYNTAX_HTML && len==3 && !memcmp(name,"css",3)) {
+                if (!preview) {
+                    if (!cssDeadline) cssDeadline=editorNowMs()+3;
+                    editorPaintHtmlCss(cap.node,cssDeadline);
+                }
+            } else if (E.syntaxLanguage == SYNTAX_NASM && len == 9 && !memcmp(name, "directive", 9))
                 editorPaintNasmDirective(cap.node);
             else editorSyntaxPaint(cap.node, editorSyntaxType(name, len));
         }
@@ -5666,7 +5842,7 @@ static void editorUpdateSyntax(void) {
     if (!E.parser) return;
     editorSyntaxParse();
     int code = E.syntaxLanguage != SYNTAX_MARKDOWN;
-    if (!E.syntaxTree && (!code || E.syntaxLimited)) return;
+    if (!E.syntaxTree && (!code || E.syntaxLimited || E.mdPaintCount)) return;
     if (code && E.syntaxTree) editorRainbowBrackets(0);
     if(E.syntaxLanguage==SYNTAX_MARKDOWN && (E.mdHeadingCount || E.mdOutline || (!E.mdExtensionsOff && E.mdDetailsCandidates)) && !E.mdHeadingValid && !E.syntaxParseDirty){
         editorMarkdownFoldIndex(ts_tree_root_node(E.syntaxTree));
@@ -5683,10 +5859,6 @@ static void editorUpdateSyntax(void) {
         end=end<E.numrows?end+1:E.numrows;
     }
     if (!E.syntaxPaintDirty && first >= E.syntaxPaintFirst && end <= E.syntaxPaintEnd) return;
-    if (!E.syntaxTree && E.syntaxPreview && E.syntaxPaintDirty) {
-        editorSyntaxClear();
-        screenChanged = 1;
-    }
     E.syntaxPaintFirst = first > SYNTAX_MARGIN ? first - SYNTAX_MARGIN : 0;
     E.syntaxPaintEnd = E.numrows - end > SYNTAX_MARGIN ? end + SYNTAX_MARGIN : E.numrows;
     E.syntaxPaintDirty = 0;
@@ -5695,17 +5867,9 @@ static void editorUpdateSyntax(void) {
     E.syntaxCacheEnd = E.syntaxPaintEnd;
     if (code) {
         TSTree *preview = E.syntaxTree ? NULL : editorCodePreview(first);
-        if (E.syntaxTree) {
-            E.syntaxPreview = 0;
-            editorPaintCode(ts_tree_root_node(E.syntaxTree), first, end, 0);
-        } else if (preview) {
-            E.syntaxPreview = 1;
-            editorPaintCode(ts_tree_root_node(preview), first, end, 1);
-            ts_tree_delete(preview);
-        } else if (E.syntaxPreview) {
-            editorSyntaxClear();
-            screenChanged = 1;
-        }
+        TSTree *tree = preview ? preview : E.syntaxTree;
+        if (tree) editorPaintCode(ts_tree_root_node(tree), first, end, preview != NULL);
+        if (preview) ts_tree_delete(preview);
         syntaxReclaimInactivePaint();
         return;
     }
@@ -5899,7 +6063,16 @@ static int editorOutlineWidth(void) {
     if(E.hexView || E.syntaxLanguage!=SYNTAX_MARKDOWN || !E.mdOutline || G.screencols<72)return 0;
     int w=G.screencols/3;return w>36?36:w;
 }
-static int editorBodyWidth(void) { return G.screencols-editorOutlineWidth(); }
+
+static int editorFilePreviewActive(void);
+
+static int editorFileImageInfoWidth(void) {
+    if (G.screencols < 38 || E.fileImageInfoHidden || !editorFilePreviewActive()) return 0;
+    int width = G.screencols / 3;
+    return width < 22 ? 22 : width > 44 ? 44 : width;
+}
+
+static int editorBodyWidth(void) { return G.screencols-editorOutlineWidth()-editorFileImageInfoWidth(); }
 static int editorOutlineRows(void) { return G.terminalrows>3 ? G.terminalrows-3 : 0; }
 
 static int editorStatusScreenRow(void) { return G.terminalrows-1; }
@@ -6018,6 +6191,12 @@ static int editorHexColumns(void) {
 
 static int editorHexHeight(void) {
     return G.screenrows > 1 ? G.screenrows - 1 : 0;
+}
+
+static size_t editorViewportTop(size_t row,size_t last,size_t height,size_t rowsBefore) {
+    size_t top=row>rowsBefore?row-rowsBefore:0;
+    size_t maxTop=last>=height-1?last-(height-1):0;
+    return top<maxTop?top:maxTop;
 }
 
 static void editorHexScroll(void) {
@@ -6242,6 +6421,10 @@ static int editorFilePreviewActive(void) {
     return kittyGraphics && E.hexView && E.fileImage && !E.fileImage->failed &&
            !E.fileImageHidden && !E.dirty && !E.hexEditing;
 }
+
+static int editorHtmlRendered(void) {
+    return !E.hexView && E.syntaxLanguage==SYNTAX_HTML && !E.htmlSourceView && E.syntaxBytes<=HTML_PREVIEW_BYTES;
+}
 static int editorVisualLayoutActive(void) { return editorWrapActive() || editorImagesActive(); }
 static markdownImage *editorMarkdownImageAt(int y);
 static void editorLoadFilePreview(void);
@@ -6263,6 +6446,43 @@ static int editorFitImage(const markdownImage *image, int available, int maxRows
     }
     if (columns) *columns = available;
     return (int)height;
+}
+
+/* Zoom percentages are relative to the initial fit. Store the offset from
+   the center per buffer and clip the enlarged image to the available cells. */
+static const int fileImageZoomLevels[] = {25, 33, 50, 67, 80, 100, 125, 150, 200, 300, 400, 600, 800};
+enum { FILE_IMAGE_FIT = 5 };
+
+static int editorFileImageZoom(void) {
+    return fileImageZoomLevels[FILE_IMAGE_FIT + E.fileImageZoom];
+}
+
+static const char *editorFileImageFormat(void) {
+    return E.fileImage->format == 100 ? "PNG" : "JPEG";
+}
+
+typedef struct fileImageLayout {
+    int columns, rows, fullColumns, fullRows;
+} fileImageLayout;
+
+static fileImageLayout editorFileImageLayout(int maxRows) {
+    fileImageLayout view = {0};
+    int available = editorBodyWidth();
+    if (maxRows <= 0 || available <= 0) return view;
+    int fitColumns, fitRows = editorFitImage(E.fileImage, available, maxRows, &fitColumns);
+    int zoom = editorFileImageZoom();
+    view.fullColumns = (fitColumns * zoom + 50) / 100;
+    view.fullRows = (fitRows * zoom + 50) / 100;
+    if (view.fullColumns < 1) view.fullColumns = 1;
+    if (view.fullRows < 1) view.fullRows = 1;
+    view.columns = view.fullColumns < available ? view.fullColumns : available;
+    view.rows = view.fullRows < maxRows ? view.fullRows : maxRows;
+    return view;
+}
+
+static int editorClampImagePan(int offset, int hidden) {
+    int before = hidden / 2, after = hidden - before;
+    return offset < -before ? -before : offset > after ? after : offset;
 }
 
 static int editorImageSize(int y, int *columns) {
@@ -6502,15 +6722,66 @@ static mdScreenLine editorWrapSegmentRaw(int y,int start){
 #error Invalid wrap cache configuration
 #endif
 static uint64_t wrapStampClock,wrapCacheClock;
-typedef struct wrapCacheEntry {uint64_t stamp,used,owner;int width,rendered,caret;size_t count,capacity;int complete;mdScreenLine *segments;} wrapCacheEntry;
+typedef struct wrapCacheEntry {
+    uint64_t stamp,used,owner;
+    int width,rendered,caret,complete,checkIndent;
+    size_t count,capacity,stride,scanned;
+    mdScreenLine last,*segments;
+} wrapCacheEntry;
 static wrapCacheEntry wrapCache[WRAP_CACHE_SLOTS];
+static void editorWrapInvalidateRow(editorConfig *buffer,int y,int column){
+    erow *row=&buffer->row[y];
+    uint64_t stamp=row->wrapStamp;
+    row->wrapStamp=0;
+    if(!stamp||column<1024||column>row->size||row->size<=65536||row->simpleAscii||
+       buffer!=activeBuffer||!editorWrapActive())return;
+    int checkIndent=strchr(" \t>-+*:0123456789",(unsigned char)row->chars[0])!=NULL;
+    int before=-1;
+    for(size_t i=0;i<WRAP_CACHE_SLOTS;i++){
+        wrapCacheEntry *c=&wrapCache[i];
+        if(c->stamp!=stamp||c->rendered||!c->scanned)continue;
+        if(before<0)before=editorRowCxToRx(row,editorRowPrevCx(row,column));
+        /* Word wrapping can inspect characters beyond the chosen break.
+           Keep only source checkpoints whose lookahead precedes the edit. */
+        int safe=before-c->width-TAB_STOP;
+        if(c->last.end>safe||!c->last.more){
+            size_t lo=0,hi=c->count;
+            while(lo<hi){size_t m=lo+(hi-lo)/2;if(c->segments[m].end<=safe)lo=m+1;else hi=m;}
+            if(!lo||!c->segments[lo-1].more)continue;
+            c->count=lo;
+            c->last=c->segments[lo-1];
+            c->scanned=(lo-1)*c->stride+1;
+        }
+        if(!row->wrapStamp)row->wrapStamp=++wrapStampClock;
+        c->stamp=row->wrapStamp;
+        c->complete=0;
+        c->checkIndent|=checkIndent&&c->last.left>0;
+        if(!c->checkIndent&&E.mdWrapRow==y&&!E.mdWrapImage&&E.mdWrapWidth==c->width&&E.mdWrapTop<c->last.end)
+            E.mdWrapRevision=E.mdRevision;
+    }
+}
+
 static void editorWrapCacheRelease(uint64_t owner){
     for(size_t i=0;i<WRAP_CACHE_SLOTS;i++)if(wrapCache[i].owner==owner){free(wrapCache[i].segments);wrapCache[i]=(wrapCacheEntry){0};}
 }
 static void editorWrapCacheAppend(wrapCacheEntry *c,mdScreenLine v){
-    if(c->count>=WRAP_CACHE_SEGMENTS)return;
-    if(c->count==c->capacity){size_t n=editorGrowCapacity(c->capacity,c->count+1);if(n>WRAP_CACHE_SEGMENTS)n=WRAP_CACHE_SEGMENTS;c->segments=xrealloc(c->segments,n*sizeof(*c->segments));c->capacity=n;}
-    c->segments[c->count++]=v;if(!v.more||v.end<=v.left)c->complete=1;
+    size_t index=c->scanned++;
+    c->last=v;
+    c->complete=!v.more||v.end<=v.left;
+    if(index%c->stride)return;
+    /* Keep checkpoints across the whole row within the original cache cap. */
+    if(c->count==WRAP_CACHE_SEGMENTS){
+        for(size_t i=2;i<c->count;i+=2)c->segments[i/2]=c->segments[i];
+        c->count=(c->count+1)/2;
+        c->stride*=2;
+        if(index%c->stride||c->count==WRAP_CACHE_SEGMENTS)return;
+    }
+    if(c->count==c->capacity){
+        size_t n=editorGrowCapacity(c->capacity,c->count+1);
+        if(n>WRAP_CACHE_SEGMENTS)n=WRAP_CACHE_SEGMENTS;
+        c->segments=xrealloc(c->segments,n*sizeof(*c->segments));c->capacity=n;
+    }
+    c->segments[c->count++]=v;
 }
 static wrapCacheEntry *editorWrapCache(int y){
     erow *r=&E.row[y];if(!r->wrapStamp)r->wrapStamp=++wrapStampClock;
@@ -6518,10 +6789,15 @@ static wrapCacheEntry *editorWrapCache(int y){
     /* A text edit or a different paint layout clears this row's stamp.
        A document edit elsewhere does not change these segments. */
     size_t slot=0;for(size_t i=0;i<WRAP_CACHE_SLOTS;i++){
-        wrapCacheEntry *c=&wrapCache[i];if(c->stamp==r->wrapStamp&&c->width==width&&c->rendered==rendered&&c->caret==caret){c->used=++wrapCacheClock;return c;}
+        wrapCacheEntry *c=&wrapCache[i];
+        if(c->stamp==r->wrapStamp&&c->width==width&&c->rendered==rendered&&c->caret==caret){
+            if(c->checkIndent&&c->last.indent!=editorWrapIndent(r,0,width)){slot=i;break;}
+            c->checkIndent=0;c->used=++wrapCacheClock;return c;
+        }
         if(c->used<wrapCache[slot].used)slot=i;
     }
-    wrapCacheEntry *c=&wrapCache[slot];c->stamp=r->wrapStamp;c->owner=E.navigationId;c->width=width;c->rendered=rendered;c->caret=caret;c->count=0;c->complete=0;c->used=++wrapCacheClock;return c;
+    wrapCacheEntry *c=&wrapCache[slot];c->stamp=r->wrapStamp;c->owner=E.navigationId;c->width=width;c->rendered=rendered;c->caret=caret;
+    c->count=c->scanned=0;c->stride=1;c->complete=c->checkIndent=0;c->used=++wrapCacheClock;return c;
 }
 static mdScreenLine editorWrapSegment(int y,int start){
     markdownTableWrap *table = editorWrappedTable(y);
@@ -6533,10 +6809,11 @@ static mdScreenLine editorWrapSegment(int y,int start){
     erow *r=&E.row[y];
     if(r->simpleAscii&&(!editorMarkdownRendered(r,y,E.mode,E.cy)||!r->mdPaint->layoutCount))return editorWrapSegmentRaw(y,start);
     wrapCacheEntry *c=editorWrapCache(y);size_t lo=0,hi=c->count;
+    if(c->scanned&&c->last.left==start){mdScreenLine v=c->last;v.y=y;return v;}
     while(lo<hi){size_t m=lo+(hi-lo)/2;if(c->segments[m].left<start)lo=m+1;else hi=m;}
     if(lo<c->count&&c->segments[lo].left==start){mdScreenLine v=c->segments[lo];v.y=y;return v;}
     mdScreenLine v=editorWrapSegmentRaw(y,start);
-    if(c->count<WRAP_CACHE_SEGMENTS&&!c->complete&&start==(c->count?c->segments[c->count-1].end:0)){
+    if(!c->complete&&start==(c->scanned?c->last.end:0)){
         editorWrapCacheAppend(c,v);
     }return v;
 }
@@ -6552,14 +6829,19 @@ static mdScreenLine editorWrapAt(int y,int rx){
     }}
     if(!editorWrapRow(y))return editorWrapSegment(y,0);
     wrapCacheEntry *c=editorWrapCache(y);
-    while(!c->complete&&c->count<WRAP_CACHE_SEGMENTS&&(!c->count||c->segments[c->count-1].end<=rx)){
-        int start=c->count?c->segments[c->count-1].end:0;mdScreenLine v=editorWrapSegmentRaw(y,start);
+    while(!c->complete&&(!c->scanned||c->last.end<=rx)){
+        int start=c->scanned?c->last.end:0;mdScreenLine v=editorWrapSegmentRaw(y,start);
         editorWrapCacheAppend(c,v);
     }
-    size_t lo=0,hi=c->count;while(lo<hi){size_t m=lo+(hi-lo)/2;if(c->segments[m].more&&c->segments[m].end<=rx&&c->segments[m].end>c->segments[m].left)lo=m+1;else hi=m;}
-    if(lo<c->count){mdScreenLine v=c->segments[lo];v.y=y;return v;}
-    mdScreenLine v=c->segments[c->count-1];v.y=y;
-    while(v.more&&v.end<=rx&&v.end>v.left)v=editorWrapSegment(y,v.end);return v;
+    mdScreenLine v=c->last;
+    if(rx<v.left){
+        size_t lo=0,hi=c->count;
+        while(lo<hi){size_t m=lo+(hi-lo)/2;if(c->segments[m].left<=rx)lo=m+1;else hi=m;}
+        v=c->segments[lo?lo-1:0];
+    }
+    v.y=y;
+    while(v.more&&v.end<=rx&&v.end>v.left)v=editorWrapSegmentRaw(y,v.end);
+    return v;
 }
 static mdScreenLine editorWrapNextLine(mdScreenLine v){
     if (v.image && v.more) return editorImageSegment(v.y, v.end, editorImageSize(v.y, NULL));
@@ -6631,6 +6913,39 @@ static mdScreenLine editorWrapCaret(int *column) {
     mdScreenLine line = editorWrapAt(E.cy, rx);
     *column = rx - line.left + line.indent;
     return line;
+}
+
+/* Place the caret relative to the body, counting visible wrapped segments.
+   Near either end of the file, keep as much context on screen as possible. */
+static void editorPlaceCaret(int center) {
+    int height=G.screenrows>0?G.screenrows:1;
+    int above=center?height/2:0;
+    if(!editorVisualLayoutActive()){
+        int last=editorFoldFileToView(editorLastRow());
+        int row=editorFoldFileToView(E.cy);
+        E.rowoff=editorFoldViewToFile((int)editorViewportTop((size_t)row,(size_t)last,(size_t)height,(size_t)above));
+        return;
+    }
+    int column;
+    mdScreenLine caret=center?editorWrapCaret(&column):editorWrapSegment(E.cy,0);
+    mdScreenLine top=caret, scan=caret;
+    int count=1, last=editorLastRow();
+    while(count<=above){
+        mdScreenLine prev=editorWrapPreviousLine(top);
+        if(editorSameScreenLine(prev,top))break;
+        top=prev;count++;
+    }
+    while(count<height){
+        mdScreenLine next=editorWrapNextLine(scan);
+        if(next.y>last||editorSameScreenLine(next,scan))break;
+        scan=next;count++;
+    }
+    while(count<height){
+        mdScreenLine prev=editorWrapPreviousLine(top);
+        if(editorSameScreenLine(prev,top))break;
+        top=prev;count++;
+    }
+    editorWrapTopSet(top);
 }
 
 static int editorScreenLineCx(mdScreenLine line, int col, int mode, int focus) {
@@ -6809,6 +7124,24 @@ static int editorFindInRow(const erow *row, int start) {
     return editorFindInRowThrough(row, start, row->size - E.searchLen);
 }
 
+static int editorSearchOverlaps(void) {
+    for (int i=1;i<E.searchLen;i++)
+        if(!memcmp(E.search,E.search+i,(size_t)(E.searchLen-i)))return 1;
+    return 0;
+}
+
+/* For needles without a prefix/suffix overlap, every match is canonical
+   regardless of scan direction. Skip empty spans before walking backward. */
+static int editorFindInRowBackward(const erow *row,int first,int last) {
+    if(first>last)return -1;
+    const char *start=memchr(row->chars+first,(unsigned char)E.search[0],(size_t)(last-first+1));
+    if(!start)return -1;
+    for(const char *p=row->chars+last;;p--){
+        if(*p==E.search[0]&&!memcmp(p,E.search,(size_t)E.searchLen))return (int)(p-row->chars);
+        if(p==start)return -1;
+    }
+}
+
 typedef struct paintSearch { int next, match; } paintSearch;
 enum { PAINT_SEARCH_ROWS = 8, PAINT_SEARCH_POINTS = 512 };
 static struct {
@@ -6828,13 +7161,7 @@ static paintSearch editorPaintSearchStart(erow *row, int from) {
     if (paintSearchLen != E.searchLen || memcmp(paintSearchNeedle, E.search, (size_t)E.searchLen)) {
         memcpy(paintSearchNeedle, E.search, (size_t)E.searchLen);
         paintSearchLen = E.searchLen;
-        paintSearchOverlaps = 0;
-        for (int i = 1; i < E.searchLen; i++) {
-            if (!memcmp(E.search, E.search + i, (size_t)(E.searchLen - i))) {
-                paintSearchOverlaps = 1;
-                break;
-            }
-        }
+        paintSearchOverlaps = editorSearchOverlaps();
         memset(paintSearchCache, 0, sizeof(paintSearchCache));
     }
     if (!paintSearchOverlaps) {
@@ -7341,6 +7668,7 @@ static void editorDrawRow(abuf *ab, erow *row) {
         rx = editorRowCxToRx(row, start);
     }
     paintSearch search = editorPaintSearchStart(row, start);
+    int colorEnd = E.syntaxLanguage == SYNTAX_MARKDOWN ? row->size : row->hlSize;
     for (int j = start; j < row->size;) {
         int width, cp;
         int n;
@@ -7356,7 +7684,7 @@ static void editorDrawRow(abuf *ab, erow *row) {
                 style = E.matchY >= 0 && E.matchY < E.numrows && row == &E.row[E.matchY] && match == E.matchX ? 2 : 1;
             }
             if (selected && j < selectedEnd && j + n > selectedFirst) style = 3;
-            unsigned char hl = row->hl ? row->hl[j] : HL_NORMAL;
+            unsigned char hl = row->hl && j < colorEnd ? row->hl[j] : HL_NORMAL;
             if (style != searchStyle) {
                 const char *bg = style == 3 ? MOCHA_VISUAL_BG : style == 2 ? MOCHA_CURRENT_MATCH_BG : style == 1 ? MOCHA_SEARCH_BG : lineBG;
                 abAppend(ab, bg, strlen(bg));
@@ -7681,7 +8009,8 @@ typedef struct kittyPlacement {
     struct stat file;
     uint64_t buffer;
     unsigned id;
-    int fileRow, screenRow, column, columns, part, rows, height;
+    int fileRow, screenRow, column, columns, rows;
+    unsigned sourceX, sourceY, sourceWidth, sourceHeight;
 } kittyPlacement;
 
 static kittyPlacement kittyPlacements[MD_VISIBLE_IMAGES];
@@ -7731,14 +8060,19 @@ static void editorSendImage(abuf *ab, unsigned id, const markdownImage *image,
     }
 }
 
-static void editorPlaceImage(abuf *ab, const kittyPlacement *place, const markdownImage *image) {
-    unsigned from = (unsigned)((uint64_t)image->height * place->part / place->height);
-    unsigned to = (unsigned)(((uint64_t)image->height * (place->part + place->rows) +
-                              place->height - 1) / place->height);
+static void editorImageSlice(unsigned pixels, int total, int offset, int visible,
+                             unsigned *start, unsigned *length) {
+    *start = (unsigned)((uint64_t)pixels * offset / total);
+    unsigned end = (unsigned)(((uint64_t)pixels * (offset + visible) + total - 1) / total);
+    *length = end - *start;
+}
+
+static void editorPlaceImage(abuf *ab, const kittyPlacement *place) {
     editorPosition(ab, place->screenRow + 2, place->column);
-    char command[144];
-    int n = snprintf(command, sizeof(command), "\x1b_Ga=p,i=%u,p=1,q=2,C=1,c=%d,r=%d,y=%u,h=%u\x1b\\",
-                     place->id, place->columns, place->rows, from, to - from);
+    char command[160];
+    int n = snprintf(command, sizeof(command), "\x1b_Ga=p,i=%u,p=1,q=2,C=1,c=%d,r=%d,x=%u,y=%u,w=%u,h=%u\x1b\\",
+                     place->id, place->columns, place->rows, place->sourceX, place->sourceY,
+                     place->sourceWidth, place->sourceHeight);
     abAppend(ab, command, (size_t)n);
 }
 
@@ -7750,12 +8084,23 @@ static void editorDrawImages(abuf *ab, int overlayRows, int redraw) {
     int slots[MD_VISIBLE_IMAGES], kept[MD_VISIBLE_IMAGES] = {0};
     size_t count = 0;
     int bodyRows = G.screenrows - overlayRows;
-    if (editorFilePreviewActive() && bodyRows > 0) {
-        int columns, height = editorFitImage(E.fileImage, G.screencols, bodyRows, &columns);
-        wanted[count] = (kittyPlacement){.file=E.fileImage->file, .buffer=E.navigationId, .fileRow=-1,
-            .screenRow=(bodyRows-height)/2, .column=(G.screencols-columns)/2+1,
-            .columns=columns, .rows=height, .height=height};
-        assets[count++] = E.fileImage;
+    if (editorFilePreviewActive()) {
+        fileImageLayout view = editorFileImageLayout(bodyRows);
+        if (view.rows && view.columns) {
+            markdownImage *image = E.fileImage;
+            int hiddenX = view.fullColumns - view.columns, hiddenY = view.fullRows - view.rows;
+            E.fileImagePanX = editorClampImagePan(E.fileImagePanX, hiddenX);
+            E.fileImagePanY = editorClampImagePan(E.fileImagePanY, hiddenY);
+            kittyPlacement *place = &wanted[count];
+            *place = (kittyPlacement){.file=image->file, .buffer=E.navigationId, .fileRow=-1,
+                .screenRow=(bodyRows-view.rows)/2, .column=(editorBodyWidth()-view.columns)/2+1,
+                .columns=view.columns, .rows=view.rows};
+            editorImageSlice(image->width, view.fullColumns, hiddenX/2+E.fileImagePanX,
+                             view.columns, &place->sourceX, &place->sourceWidth);
+            editorImageSlice(image->height, view.fullRows, hiddenY/2+E.fileImagePanY,
+                             view.rows, &place->sourceY, &place->sourceHeight);
+            assets[count++] = image;
+        }
     }
     int limit = editorImagesActive() ? bodyRows : 0;
     if (limit > mdDrawnCount) limit = mdDrawnCount;
@@ -7767,8 +8112,11 @@ static void editorDrawImages(abuf *ab, int overlayRows, int redraw) {
         markdownImage *image = editorMarkdownImageAt(line.y);
         int columns, height = editorImageSize(line.y, &columns);
         if (!image || !height) continue;
-        wanted[count] = (kittyPlacement){.file=image->file, .buffer=E.navigationId, .fileRow=line.y,
-            .screenRow=first, .column=editorGutterWidth()+1, .columns=columns, .part=line.left, .rows=y-first, .height=height};
+        kittyPlacement *place = &wanted[count];
+        *place = (kittyPlacement){.file=image->file, .buffer=E.navigationId, .fileRow=line.y,
+            .screenRow=first, .column=editorGutterWidth()+1, .columns=columns, .rows=y-first,
+            .sourceWidth=image->width};
+        editorImageSlice(image->height, height, line.left, place->rows, &place->sourceY, &place->sourceHeight);
         assets[count++] = image;
     }
     for (size_t j = 0; j < count; j++) {
@@ -7816,9 +8164,10 @@ static void editorDrawImages(abuf *ab, int overlayRows, int redraw) {
         kittyPlacement *old = &kittyPlacements[slot];
         if (!place->id) place->id = old->id;
         if (redraw || !old->id || old->screenRow != place->screenRow || old->column != place->column ||
-            old->columns != place->columns || old->part != place->part ||
-            old->rows != place->rows || old->height != place->height)
-            editorPlaceImage(ab, place, assets[i]);
+            old->columns != place->columns || old->rows != place->rows ||
+            old->sourceX != place->sourceX || old->sourceY != place->sourceY ||
+            old->sourceWidth != place->sourceWidth || old->sourceHeight != place->sourceHeight)
+            editorPlaceImage(ab, place);
         *old = *place;
     }
 }
@@ -7847,8 +8196,7 @@ static void editorDrawScroll(abuf *ab, int delta) {
     else editorDrawRows(ab, 0, -delta);
 }
 
-static int editorDrawLabel(abuf *ab, const char *label, int limit) {
-    int len = (int)strlen(label);
+static int editorDrawLabelBytes(abuf *ab, const char *label, int len, int limit) {
     int rx = 0;
     for (int j = 0; j < len && rx < limit;) {
         int width, cp;
@@ -7864,6 +8212,10 @@ static int editorDrawLabel(abuf *ab, const char *label, int limit) {
         j += n;
     }
     return rx;
+}
+
+static int editorDrawLabel(abuf *ab, const char *label, int limit) {
+    return editorDrawLabelBytes(ab, label, (int)strlen(label), limit);
 }
 
 static const char *editorEncodingName(void) {
@@ -9204,6 +9556,7 @@ static void editorTerminalFocus(void) {
     editorKeyReset(activeBuffer);
     editorUndoCommit();
     editorOutlineBlur();
+    editorFileImageInfoBlur();
     mouseHeld=0;
     terminal.focused=terminal.dirty=1;
 }
@@ -9404,9 +9757,12 @@ static void editorDrawTerminalCursor(abuf *ab) {
 static void editorDrawStatusBar(struct abuf *ab) {
     char position[80] = "";
     int image = editorFilePreviewActive();
-    if (E.hexView && !image) snprintf(position, sizeof(position), " 0x%zX/%zX ", E.hexPos, E.hexLen);
+    if (image) snprintf(position, sizeof(position), " %d%% ", editorFileImageZoom());
+    else if (E.hexView) snprintf(position, sizeof(position), " 0x%zX/%zX ", E.hexPos, E.hexLen);
+    else if (editorHtmlRendered() && E.htmlPreview && E.htmlPreview->count)
+        snprintf(position, sizeof(position), " %d/%zu ", E.htmlPreviewTop+1, E.htmlPreview->count);
     char encoding[32], fileSize[40], battery[24], power[32], clock[24];
-    snprintf(encoding, sizeof(encoding), " %s ", image ? (E.fileImage->format == 100 ? "PNG" : "JPEG") :
+    snprintf(encoding, sizeof(encoding), " %s ", image ? editorFileImageFormat() :
              E.hexView ? "HEX" : editorEncodingName());
     editorFormatFileSize(fileSize, sizeof(fileSize), E.hexView ? E.hexLen : E.textBytes);
     snprintf(battery, sizeof(battery), " %s ", G.batteryText);
@@ -9444,11 +9800,13 @@ static void editorDrawStatusBar(struct abuf *ab) {
         modeStyle = MOCHA_SEARCH_BG MOCHA_DARK;
     } else if (E.mode == MODE_COMMAND) {
         modeLabel = " COMMAND "; modeStyle = MOCHA_MAUVE_BG MOCHA_DARK;
+    } else if (editorHtmlRendered()) {
+        modeLabel = " HTML PREVIEW "; modeStyle = MOCHA_MAUVE_BG MOCHA_DARK;
     }
     int modeWidth = (int)strlen(modeLabel);
     int room = G.screencols > modeWidth ? G.screencols - modeWidth : 0;
     int used = 0;
-    int showPosition = E.hexView && !image && (int)strlen(position) <= room - used;
+    int showPosition = *position && (int)strlen(position) <= room - used;
     if (showPosition) used += (int)strlen(position);
     int showClock = clockWidth <= room - used;
     if (showClock) used += clockWidth;
@@ -9714,13 +10072,16 @@ typedef struct shortcutHelpEntry {
     const char *description;
 } shortcutHelpEntry;
 static const shortcutHelpEntry keyHelp[] = {
-    {"h / Left",CMD_LEFT,"Move left (also Outline and Help)"},
-    {"j / Down",CMD_DOWN,"Move down (also Outline and Help)"},
-    {"k / Up",CMD_UP,"Move up (also Outline and Help)"},
-    {"l / Right",CMD_RIGHT,"Move right (also Outline and Help)"},
+    {"h / Left",CMD_LEFT,"Move left or pan an image left"},
+    {"j / Down",CMD_DOWN,"Move down or pan an image down"},
+    {"k / Up",CMD_UP,"Move up or pan an image up"},
+    {"l / Right",CMD_RIGHT,"Move right or pan an image right"},
     {"PgUp",CMD_PAGE_UP,NULL},
     {"PgDn",CMD_PAGE_DOWN,NULL},
     {"i",CMD_INSERT,"Enter Insert or HEX edit"},
+    {"+",CMD_IMAGE_ZOOM_IN,"Zoom in (Image)"},
+    {"-",CMD_IMAGE_ZOOM_OUT,"Zoom out (Image)"},
+    {"i",CMD_IMAGE_INFO,"Toggle file information (Image)"},
     {"a",CMD_APPEND,"Insert after cursor (Normal)"},
     {"o",CMD_OPEN_BELOW,"Open a line below (Normal)"},
     {"x",CMD_DELETE_CHAR,"Delete a character or byte (Normal or HEX)"},
@@ -9885,8 +10246,18 @@ static void editorPrefixLabel(const prefixBinding *binding,char *label,size_t si
     else snprintf(label,size,"%c%c",binding->prefix,binding->key);
 }
 
+static editorCommand editorFileImageKey(int key) {
+    switch (key) {
+        case '+': return CMD_IMAGE_ZOOM_IN;
+        case '-': return CMD_IMAGE_ZOOM_OUT;
+        case 'i': return CMD_IMAGE_INFO;
+        default: return CMD_NONE;
+    }
+}
+
 static int editorKeyUsesCommand(int key,editorCommand command) {
-    if (editorGlobalCommandForKey(key)==command || editorHelpKeyOverride(key)==command) return 1;
+    if (editorGlobalCommandForKey(key)==command || editorHelpKeyOverride(key)==command ||
+        editorFileImageKey(key)==command) return 1;
     static const struct {int mode,hex,editing;} contexts[]={
         {MODE_NORMAL,0,0},{MODE_INSERT,0,0},{MODE_VISUAL,0,0},{MODE_COMMAND,0,0},
         {MODE_SEARCH,0,0},{MODE_NORMAL,1,0},{MODE_NORMAL,1,1},{MODE_SEARCH,1,0}
@@ -9910,7 +10281,7 @@ static size_t editorAppendShortcut(char *out,size_t used,size_t room,const char 
 static int editorCommandShortcutLabel(editorCommand command,char *out,size_t room) {
     static const struct {int key; const char *label;} keys[]={
         {'h',"h"},{'j',"j"},{'k',"k"},{'l',"l"},{'x',"x"},{'y',"y"},{'u',"u"},
-        {'i',"i"},{'a',"a"},{'o',"o"},{'v',"v"},{'s',"s"},{'n',"n"},{'N',"N"},
+        {'i',"i"},{'a',"a"},{'o',"o"},{'v',"v"},{'s',"s"},{'n',"n"},{'N',"N"},{'+',"+"},{'-',"-"},
         {'/',"/"},{':',":"},{'\r',"Enter"},{'\t',"Tab"},{'\x1b',"Esc"},{'q',"q"},
         {BACKSPACE,"Backspace"},{DEL_KEY,"Delete"},
         {ARROW_LEFT,"Left"},{ARROW_RIGHT,"Right"},{ARROW_UP,"Up"},{ARROW_DOWN,"Down"},
@@ -10171,6 +10542,18 @@ static void editorDrawMessageBar(struct abuf *ab) {
         editorDrawWhichKeyCompact(ab);
     } else if (time(NULL) - E.statusmsg_time < 5) {
         editorDrawLabel(ab, E.statusmsg, G.screencols);
+    } else if (editorFilePreviewActive()) {
+        const char *hint = E.fileImageInfoFocus ? " Arrows / PgUp / PgDn Scroll   Ctrl+g Focus   i Details   s HEX" :
+            !E.fileImageInfoHidden && !editorFileImageInfoWidth() ? " + / - Zoom   Widen window for details" :
+            " + / - Zoom   Arrows Pan   i Details   s HEX   Ctrl+g Focus";
+        editorDrawLabel(ab, hint, G.screencols);
+    } else if (editorHtmlRendered()) {
+        editorDrawLabel(ab,E.mode==MODE_INSERT ? " Editing HTML source on the current line" :
+            " i Edit line   s Source   PgUp/PgDn Scroll",G.screencols);
+    } else if (E.mode==MODE_NORMAL && E.syntaxLanguage==SYNTAX_MARKDOWN) {
+        editorDrawLabel(ab,E.mdSourceView?" s Markdown preview":" s Markdown source",G.screencols);
+    } else if (E.mode==MODE_NORMAL && E.hexView && E.fileImage && !E.fileImage->failed && !E.dirty && !E.hexEditing) {
+        editorDrawLabel(ab," s Image preview",G.screencols);
     }
     abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);
 }
@@ -10383,6 +10766,156 @@ static void editorDrawHexRows(abuf *ab) {
     }
 }
 
+typedef struct fileImageField {
+    const char *label, *value; /* a NULL value renders a section heading */
+} fileImageField;
+
+static void editorImageInfoRow(abuf *ab, int row, int width) {
+    editorPosition(ab, row, G.screencols - width + 1);
+    const char *bg = row == 2 ? MOCHA_OUTLINE_HEAD_BG : MOCHA_MANTLE_BG;
+    abAppend(ab, bg, strlen(bg));
+    abAppend(ab, MOCHA_OUTLINE_EDGE, sizeof(MOCHA_OUTLINE_EDGE) - 1);
+    int divider = row == editorTerminalDividerRow();
+    editorMarkdownGlyph(ab, divider ? "┤" : "│", divider ? "+" : "|");
+    abAppend(ab, " ", 1);
+}
+
+/* Measure and draw with the same UTF-8 cell boundaries so scroll positions
+   stay correct when the pane is resized or a path contains wide characters. */
+static int editorImageInfoFields(abuf *ab, const fileImageField *fields, size_t count,
+                                 int width, int first, int rows) {
+    int y = 0, labelColumns = width >= 32 ? 12 : 10;
+    for (size_t i = 0; i < count; i++) {
+        const char *label = fields[i].label;
+        const char *value = fields[i].value;
+        if (!value) {
+            if (ab && y >= first && y - first < rows) {
+                editorImageInfoRow(ab, y - first + 3, width);
+                abAppend(ab, MOCHA_LAVENDER, sizeof(MOCHA_LAVENDER) - 1);
+                editorDrawHelpCell(ab, label, width - 2);
+            }
+            y++;
+            continue;
+        }
+        int length = (int)strlen(value), valueWidth = width - 2 - (label ? labelColumns + 1 : 0);
+        for (int start = 0; start < length; y++) {
+            int end = start, used = 0;
+            while (end < length && used < valueWidth) {
+                int cells, cp;
+                int bytes = utf8Unit(value + end, length - end, used, &cells, &cp);
+                if (used + cells > valueWidth) break;
+                used += cells;
+                end += bytes;
+            }
+            if (label && end < length) {
+                int space = end;
+                while (space > start && value[space] != ' ') space--;
+                if (space > start) end = space;
+            }
+            if (ab && y >= first && y - first < rows) {
+                editorImageInfoRow(ab, y - first + 3, width);
+                if (label) {
+                    abAppend(ab, MOCHA_SUBTEXT, sizeof(MOCHA_SUBTEXT) - 1);
+                    editorDrawHelpCell(ab, start ? "" : label, labelColumns);
+                    abAppend(ab, " ", 1);
+                }
+                abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
+                int drawn = editorDrawLabelBytes(ab, value + start, end - start, valueWidth);
+                editorDrawSpaces(ab, valueWidth - drawn);
+            }
+            start = end;
+            if (label) while (start < length && value[start] == ' ') start++;
+        }
+    }
+    return y;
+}
+
+static unsigned editorImageGcd(unsigned a, unsigned b) {
+    while (b) {
+        unsigned remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    return a;
+}
+
+static void editorDrawFileImageInfo(abuf *ab, int width) {
+    int rows = editorOutlineRows() - 1;
+    if (rows < 0) return;
+    const markdownImage *image = E.fileImage;
+    const imageMetadata *metadata = &image->metadata;
+    const imageFileDetails *details = &E.fileImageDetails;
+    char format[48], dimensions[42], aspect[32], megapixels[24], color[48], density[42] = "";
+    char preview[42] = "", size[64], modified[32] = "", camera[114], iso[16] = "";
+    char aperture[24] = "", exposure[32] = "", focalLength[24] = "";
+    unsigned divisor = editorImageGcd(metadata->width, metadata->height);
+    snprintf(format, sizeof(format), "%s%s%s", editorFileImageFormat(),
+             details->scan ? " / " : "", details->scan ? details->scan : "");
+    snprintf(dimensions, sizeof(dimensions), "%u x %u px", metadata->width, metadata->height);
+    snprintf(aspect, sizeof(aspect), "%u:%u", metadata->width / divisor, metadata->height / divisor);
+    snprintf(megapixels, sizeof(megapixels), "%.2f MP", metadata->width * (double)metadata->height / 1000000);
+    snprintf(color, sizeof(color), "%s, %u-bit", metadata->colorModel ? metadata->colorModel : "Unknown", metadata->depth);
+    if (details->dpiX && details->dpiY) {
+        if (details->dpiX == details->dpiY) snprintf(density, sizeof(density), "%u dpi", details->dpiX);
+        else snprintf(density, sizeof(density), "%u x %u dpi", details->dpiX, details->dpiY);
+    }
+    if (metadata->width != image->width || metadata->height != image->height)
+        snprintf(preview, sizeof(preview), "%u x %u px", image->width, image->height);
+    snprintf(size, sizeof(size), "%ju bytes", (uintmax_t)image->file.st_size);
+    time_t seconds = image->file.st_mtime;
+    struct tm local;
+    if (localtime_r(&seconds, &local) && !strftime(modified, sizeof(modified), "%Y-%m-%d %H:%M:%S", &local))
+        modified[0] = '\0';
+
+    const char *make = details->make;
+    if (*make && !strncasecmp(details->model, make, strlen(make))) make = "";
+    snprintf(camera, sizeof(camera), "%s%s%s", make, *make && *details->model ? " " : "", details->model);
+    static const char *const orientation[] = {
+        "", "Normal", "Mirror horizontally", "Rotate 180°", "Mirror vertically",
+        "Transpose", "Rotate 90° CW", "Transverse", "Rotate 90° CCW"
+    };
+    const char *rotation = orientation[details->orientation];
+    if (details->iso) snprintf(iso, sizeof(iso), "%u", details->iso);
+    if (details->aperture) snprintf(aperture, sizeof(aperture), "f/%.3g", details->aperture);
+    if (details->shutterNumerator && details->shutterDenominator) {
+        unsigned n = details->shutterNumerator, d = details->shutterDenominator;
+        if (n < d) {
+            unsigned ratio = editorImageGcd(n, d);
+            snprintf(exposure, sizeof(exposure), "%u/%u s", n / ratio, d / ratio);
+        } else snprintf(exposure, sizeof(exposure), "%.6g s", (double)n / d);
+    }
+    if (details->focalLength) snprintf(focalLength, sizeof(focalLength), "%.4g mm", details->focalLength);
+    int capture = *camera || *details->captured || *rotation || *exposure || *aperture || *iso || *focalLength;
+    const fileImageField fields[] = {
+        {"Pixels", dimensions}, {"Aspect", aspect}, {"Megapixels", megapixels},
+        {"Format", format}, {"Color", color}, {"DPI", density},
+        {"Alpha", details->transparency ? details->transparency : ""}, {"Preview", preview},
+        {"CAMERA", capture ? NULL : ""}, {"Camera", camera}, {"Captured", details->captured},
+        {"EXIF orient.", rotation}, {"Shutter", exposure}, {"Aperture", aperture},
+        {"ISO", iso}, {"Focal length", focalLength},
+        {"FILE", NULL}, {"Size", size}, {"Modified", modified}, {"Path", NULL}, {NULL, image->path}
+    };
+    size_t count = sizeof(fields) / sizeof(*fields);
+    int total = editorImageInfoFields(NULL, fields, count, width, 0, 0);
+    E.fileImageInfoMaxTop = total > rows ? total - rows : 0;
+    if (E.fileImageInfoTop > E.fileImageInfoMaxTop) E.fileImageInfoTop = E.fileImageInfoMaxTop;
+    int top = E.fileImageInfoTop;
+    editorImageInfoRow(ab, 2, width);
+    const char *title = E.fileImageInfoFocus ? MOCHA_SKY : MOCHA_LAVENDER;
+    abAppend(ab, title, strlen(title));
+    char heading[48];
+    snprintf(heading, sizeof(heading), "%s%s%s", E.fileImageInfoFocus ? "DETAILS [KEY]" : "IMAGE DETAILS",
+             top ? " ↑" : "", top < E.fileImageInfoMaxTop ? " ↓" : "");
+    editorDrawHelpCell(ab, heading, width - 2);
+    editorImageInfoFields(ab, fields, count, width, top, rows);
+    for (int y = total - top; y < rows; y++) {
+        editorImageInfoRow(ab, y + 3, width);
+        editorDrawSpaces(ab, width - 2);
+    }
+    abAppend(ab, MOCHA_EDITOR_STYLE, sizeof(MOCHA_EDITOR_STYLE) - 1);
+    E.fileImageInfoDirty = 0;
+}
+
 static void editorRefreshHex(abuf *ab) {
     static char clock[16], battery[16], power[24];
     static unsigned resourceRevision;
@@ -10394,7 +10927,7 @@ static void editorRefreshHex(abuf *ab) {
     static size_t oldPage;
     int whichChanged = whichKey != oldWhichKey || (whichKey && oldPage!=E.keys.page);
     int visible = time(NULL) - E.statusmsg_time < 5;
-    if (!screenChanged && !E.hexChanged && !whichChanged && !editorTabNeedsDraw() && !imageDrawPending &&
+    if (!screenChanged && !E.hexChanged && !(preview && E.fileImageInfoDirty) && !whichChanged && !editorTabNeedsDraw() && !imageDrawPending &&
         !(terminal.paneRows && terminal.dirty) && resourceRevision == G.resourceRevision &&
         visible == messageVisible && direction == G.powerDirection && !strcmp(clock, G.clockText) &&
         !strcmp(battery, G.batteryText) && !strcmp(power, G.powerText)) return;
@@ -10403,6 +10936,7 @@ static void editorRefreshHex(abuf *ab) {
     if (screenChanged && !preview) abAppend(ab, "\x1b[2J", 4);
     if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(ab);
     if (screenChanged) editorRenderInvalidate();
+    int overlayRows = editorWhichKeyRows();
     if (preview) {
         if (screenChanged || (whichChanged && !whichKey)) {
             const char blank[] = MOCHA_EDITOR_STYLE "\x1b[2K";
@@ -10411,13 +10945,16 @@ static void editorRefreshHex(abuf *ab) {
                 abAppend(ab, blank, sizeof(blank) - 1);
             }
         }
+        int width = editorFileImageInfoWidth();
+        if (width && (screenChanged || whichChanged || E.fileImageInfoDirty)) editorDrawFileImageInfo(ab, width);
+        else if (!width) E.fileImageInfoDirty = 0;
     } else if (screenChanged || E.hexChanged || (whichChanged && !whichKey)) editorDrawHexRows(ab);
     if (whichKey && (whichChanged || screenChanged || E.hexChanged)) { editorDrawWhichKey(ab); editorRenderInvalidate(); }
     editorPosition(ab, editorStatusScreenRow(), 1);
     editorDrawStatusBar(ab);
     editorPosition(ab, editorMessageScreenRow(), 1);
     editorDrawMessageBar(ab);
-    if (preview) editorDrawImages(ab, editorWhichKeyRows(), screenChanged);
+    if (preview) editorDrawImages(ab, overlayRows, screenChanged);
     editorDrawTerminal(ab,screenChanged);
     if (editorTerminalFocused()) {
         editorDrawTerminalCursor(ab);
@@ -10450,6 +10987,233 @@ static void editorRefreshHex(abuf *ab) {
     direction = G.powerDirection; messageVisible = visible; oldWhichKey = whichKey;oldPage=E.keys.page;
 }
 
+typedef struct htmlEditView {
+    int first, after, raw, count;
+    size_t prefixEnd, suffixStart;
+    int prefix, suffix;
+} htmlEditView;
+
+typedef struct htmlViewLine {
+    const htmlPreviewLine *line;
+    size_t first, end;
+} htmlViewLine;
+
+static int editorHtmlRevealedRow(void) {
+    return E.mode==MODE_INSERT || E.mode==MODE_SEARCH ? E.cy : -1;
+}
+
+static htmlEditView editorHtmlEditView(const htmlPreview *page, int source) {
+    int count=page?(int)page->count:0;
+    htmlEditView view={.first=count,.after=count,.raw=-1,.count=count};
+    if (source<0) return view;
+    int low=0, high=count;
+    while (low<high) {
+        int mid=low+(high-low)/2;
+        if (page->lines[mid].lastSource<source) low=mid+1;
+        else high=mid;
+    }
+    view.first=view.after=low;
+    while (view.after<count && page->lines[view.after].firstSource<=source) view.after++;
+    if (view.first<view.after) {
+        const htmlPreviewLine *first=&page->lines[view.first];
+        const htmlPreviewLine *last=&page->lines[view.after-1];
+        view.prefixEnd=first->first;
+        while (view.prefixEnd<first->end && (int)page->cells[view.prefixEnd].source.row<source)
+            view.prefixEnd++;
+        view.suffixStart=last->end;
+        while (view.suffixStart>last->first && (int)page->cells[view.suffixStart-1].source.row>source)
+            view.suffixStart--;
+        view.prefix=view.prefixEnd>first->first;
+        view.suffix=view.suffixStart<last->end;
+    }
+    view.raw=view.first+view.prefix;
+    view.count=count-(view.after-view.first)+view.prefix+1+view.suffix;
+    return view;
+}
+
+static htmlViewLine editorHtmlViewLine(const htmlPreview *page, htmlEditView view, int row) {
+    if (!page || row<0 || row>=view.count || row==view.raw) return (htmlViewLine){0};
+    if (view.raw>=0 && row>=view.first) {
+        if (row<view.raw) {
+            const htmlPreviewLine *first=&page->lines[view.first];
+            return (htmlViewLine){first,first->first,view.prefixEnd};
+        }
+        if (view.suffix && row==view.raw+1) {
+            const htmlPreviewLine *last=&page->lines[view.after-1];
+            return (htmlViewLine){last,view.suffixStart,last->end};
+        }
+        row=view.after+row-view.raw-1-view.suffix;
+    }
+    const htmlPreviewLine *line=&page->lines[row];
+    return (htmlViewLine){line,line->first,line->end};
+}
+
+static size_t editorHtmlCaretCell(const htmlPreview *page, TSPoint source) {
+    size_t low=0, high=page?page->cellCount:0;
+    while (low<high) {
+        size_t mid=low+(high-low)/2;
+        if (editorMarkdownPointBefore(page->cells[mid].source,source)) low=mid+1;
+        else high=mid;
+    }
+    if (low && (low==page->cellCount || (page->cells[low].source.row!=source.row ||
+        page->cells[low].source.column!=source.column)) && page->cells[low-1].source.row==source.row)
+        low--;
+    if (page && low && low==page->cellCount) low--;
+    return low;
+}
+
+static int editorHtmlCellRow(const htmlPreview *page, size_t cell) {
+    int low=0, high=page?(int)page->count:0;
+    while (low<high) {
+        int mid=low+(high-low)/2;
+        if (page->lines[mid].end<=cell) low=mid+1;
+        else high=mid;
+    }
+    return low;
+}
+
+static void editorHtmlSelectCell(const htmlPreview *page, size_t index) {
+    if (!page || index>=page->cellCount || !E.numrows) return;
+    TSPoint point=page->cells[index].source;
+    int y=terminalClamp((int)point.row,0,E.numrows-1);
+    erow *row=&E.row[y];
+    E.cy=y;
+    E.cx=editorRowBoundary(row,terminalClamp((int)point.column,0,row->size));
+}
+
+static int editorHtmlSelectLine(const htmlPreview *page, htmlViewLine line, int column) {
+    if (!line.line || line.first==line.end) return 0;
+    int offset=line.line->leading-page->cells[line.first].column;
+    size_t cell=line.first;
+    while (cell+1<line.end && offset+page->cells[cell+1].column<=column) cell++;
+    editorHtmlSelectCell(page,cell);
+    return 1;
+}
+
+static void editorHtmlPaintLine(abuf *row, const htmlPreview *page, htmlViewLine line) {
+    if (!line.line) return;
+    const htmlPreviewLine *source=line.line;
+    size_t from=0, to=source->paint.len;
+    if (line.first!=source->first) {
+        editorDrawSpaces(row,source->leading);
+        from=source->prefix+page->cells[line.first].byte;
+    }
+    if (line.end!=source->end) to=source->prefix+page->cells[line.end].byte;
+    abAppend(row,source->paint.b ? source->paint.b+from : NULL,to-from);
+    if (line.end!=source->end) abAppend(row,MOCHA_EDITOR_STYLE,sizeof(MOCHA_EDITOR_STYLE)-1);
+}
+
+static void editorRefreshHtml(abuf *ab) {
+    static int oldTop=-1, oldOverlay=-1, oldMode=-1, oldFocus=-1, oldRaw=-1, oldCaret=-1, oldColumn=-1, oldColoff=-1;
+    static size_t oldPage;
+    static uint64_t oldRevision;
+    static unsigned oldResource;
+    static char oldClock[sizeof(G.clockText)];
+    static char oldMessage[sizeof(E.statusmsg)];
+    editorScroll();
+    int raw=editorHtmlRevealedRow();
+    if (raw>=0) editorUpdateSyntax();
+    else editorSyntaxParse();
+    int overlay=editorWhichKeyRows(), rows=G.screenrows-overlay, focus=editorTerminalFocused();
+    const char *message=time(NULL)-E.statusmsg_time<5?E.statusmsg:"";
+    int rebuilt=0;
+    if (E.syntaxTree && !E.syntaxLimited) {
+        htmlPreview *cached=E.htmlPreview;
+        if (!cached || cached->width!=G.screencols || cached->sourceRows!=E.numrows ||
+            (cached->revision!=E.mdRevision && (E.mode!=MODE_INSERT || editorNowMs()>=E.htmlRenderAt))) {
+            editorBuildHtmlPreview(G.screencols);
+            rebuilt=1;
+        }
+    }
+    htmlPreview *page=E.htmlPreview;
+    if (page && page->cellCount && !E.htmlPositioned) {
+        E.htmlPositioned=1;
+        if (E.mode==MODE_NORMAL) {
+            size_t cell=editorHtmlCaretCell(page,(TSPoint){(uint32_t)E.cy,(uint32_t)E.cx});
+            editorHtmlSelectCell(page,cell);
+        }
+    }
+    htmlEditView view=editorHtmlEditView(page,raw);
+    int caret=view.raw, column=0;
+    if (raw>=0 && raw<E.numrows)
+        column=editorRowCxToRx(&E.row[raw],E.cx)-E.coloff;
+    else if (raw<0 && page && page->cellCount) {
+        size_t cell=editorHtmlCaretCell(page,(TSPoint){(uint32_t)E.cy,(uint32_t)E.cx});
+        caret=editorHtmlCellRow(page,cell);
+        if (caret<(int)page->count) column=page->lines[caret].leading+page->cells[cell].column;
+    }
+    int top=view.count>rows?view.count-rows:0;
+    if (caret>=0) {
+        if (caret<E.htmlPreviewTop) E.htmlPreviewTop=caret;
+        if (caret>=E.htmlPreviewTop+rows) E.htmlPreviewTop=caret-rows+1;
+    }
+    E.htmlPreviewTop=terminalClamp(E.htmlPreviewTop,0,top);
+    int repaint=screenChanged || rebuilt || oldTop!=E.htmlPreviewTop || oldOverlay!=overlay || oldRaw!=raw;
+    int rawChanged=raw>=0 && (oldRevision!=E.mdRevision || oldColoff!=E.coloff ||
+        (E.paintDirtyValid && raw>=E.paintDirtyFrom && raw<E.paintDirtyTo));
+    int helpChanged=overlay!=oldOverlay || E.keys.page!=oldPage || E.mode==MODE_COMMAND;
+    if (!repaint && !rawChanged && !helpChanged && !editorTabNeedsDraw() && !(terminal.paneRows && terminal.dirty) &&
+        oldCaret==caret && oldColumn==column && oldMode==(int)E.mode && oldFocus==focus &&
+        !strcmp(oldMessage,message) && oldResource==G.resourceRevision && !strcmp(oldClock,G.clockText)) return;
+    abAppend(ab,"\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE,sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE)-1);
+    if (screenChanged) { editorClearImages(); abAppend(ab,"\x1b[2J",4); editorRenderInvalidate(); }
+    if (screenChanged || editorTabNeedsDraw()) editorDrawTabline(ab);
+    if (repaint || rawChanged) {
+        int start=repaint?0:view.raw-E.htmlPreviewTop;
+        int end=repaint?rows:start+1;
+        for (int y=start;y<end && y>=0 && y<rows;y++) {
+            abuf *row=&renderScratch;
+            row->len=0;
+            int index=E.htmlPreviewTop+y;
+            abAppend(row,MOCHA_EDITOR_STYLE,sizeof(MOCHA_EDITOR_STYLE)-1);
+            if (index==view.raw) abAppend(row,MOCHA_SURFACE_BG,sizeof(MOCHA_SURFACE_BG)-1);
+            abAppend(row,"\x1b[2K",4);
+            if (index==view.raw) {
+                if (raw<E.numrows) {
+                    mdDrawColumns=G.screencols;
+                    editorDrawRow(row,&E.row[raw]);
+                    mdDrawColumns=0;
+                }
+            } else if (index<view.count) {
+                editorHtmlPaintLine(row,page,editorHtmlViewLine(page,view,index));
+            } else if (!y) {
+                const char *notice=!page?" Rendering HTML..." : page->limited?" HTML preview truncated":" No visible content";
+                editorDrawLabel(row,notice,G.screencols);
+            } else if (page && page->limited && index==view.count) {
+                editorDrawLabel(row," Preview truncated",G.screencols);
+            }
+            editorRenderRow(ab,y+1,row);
+        }
+    }
+    if (overlay && (repaint || helpChanged)) { editorDrawWhichKey(ab); editorInvalidateWhichKeyRows(); }
+    editorPosition(ab,editorStatusScreenRow(),1);
+    editorDrawStatusBar(ab);
+    editorPosition(ab,editorMessageScreenRow(),1);
+    editorDrawMessageBar(ab);
+    editorDrawTerminal(ab,screenChanged);
+    if (focus) editorDrawTerminalCursor(ab);
+    else if (E.mode==MODE_COMMAND || E.mode==MODE_SEARCH) {
+        int columns;
+        if (E.mode==MODE_COMMAND) editorCommandOffset(&columns);
+        else editorSearchOffset(&columns);
+        editorPosition(ab,editorMessageScreenRow(),terminalClamp(columns+2,1,G.screencols));
+        abAppend(ab,"\x1b[6 q\x1b[?25h",sizeof("\x1b[6 q\x1b[?25h")-1);
+    } else if (caret>=E.htmlPreviewTop && caret-E.htmlPreviewTop<rows) {
+        editorPosition(ab,caret-E.htmlPreviewTop+2,terminalClamp(column+1,1,G.screencols));
+        if (E.mode==MODE_INSERT) abAppend(ab,"\x1b[6 q\x1b[?25h",sizeof("\x1b[6 q\x1b[?25h")-1);
+        else abAppend(ab,"\x1b[2 q\x1b[?25h",sizeof("\x1b[2 q\x1b[?25h")-1);
+    }
+    abAppend(ab,"\x1b[?2026l",8);
+    writeAll(ab->b,ab->len);
+    screenChanged=0;
+    E.paintDirtyValid=0;
+    oldTop=E.htmlPreviewTop; oldOverlay=overlay; oldPage=E.keys.page;
+    oldRaw=raw; oldMode=E.mode; oldFocus=focus; oldResource=G.resourceRevision;
+    oldCaret=caret; oldColumn=column; oldRevision=E.mdRevision; oldColoff=E.coloff;
+    snprintf(oldMessage,sizeof(oldMessage),"%s",message);
+    memcpy(oldClock,G.clockText,sizeof(oldClock));
+}
+
 static void editorRefreshScreen(void) {
     static abuf ab = {NULL, 0, 0};
     static int oldRowoff = -1, oldColoff = -1;
@@ -10470,9 +11234,14 @@ static void editorRefreshScreen(void) {
     editorUpdateSystemStatus();
     editorCheckExternalFiles();
     if (G.terminalrows == 0 || G.screencols == 0) return;
+    if (E.hexView) editorLoadFilePreview();
+    if (!editorFileImageInfoWidth()) editorFileImageInfoBlur();
+    static int oldHtmlRendered;
+    int htmlRendered=editorHtmlRendered();
+    if (htmlRendered!=oldHtmlRendered) screenChanged=1;
+    oldHtmlRendered=htmlRendered;
     editorTerminalResize(editorTerminalLayout());
     ab.len = 0;
-    if (E.hexView) editorLoadFilePreview();
     if (G.screenrows == 0 || (E.hexView && !editorFilePreviewActive() && editorHexHeight() == 0)) {
         if (!screenChanged) return;
         editorClearImages();
@@ -10490,13 +11259,25 @@ static void editorRefreshScreen(void) {
     }
     if(!editorOutlineWidth()&&E.mdOutlineFocus){E.mdOutlineFocus=0;screenChanged=1;}
     if (E.hexView) { editorRefreshHex(&ab); return; }
+    if (htmlRendered) { editorRefreshHtml(&ab); return; }
     const char *encoding = editorEncodingName();
     int textChanged = E.syntaxDirty;
     static size_t previousBytes;
+    int center=E.searchCenterPending&&E.cy==E.matchY;
+    E.searchCenterPending=0;
+    if(center)editorPlaceCaret(1);
     editorScroll();
     indentScope oldGuide = E.guide;
     editorUpdateSyntax();
-    if (E.syntaxLanguage == SYNTAX_MARKDOWN) editorScroll();
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
+        /* Revealing a match or switching out of Search can change its wrap. */
+        if(center){
+            int top=E.rowoff;
+            editorPlaceCaret(1);
+            if(E.rowoff!=top)editorUpdateSyntax();
+        }
+        editorScroll();
+    }
     editorGuideUpdate(textChanged || screenChanged, editorNowMs());
     int guideChanged = oldGuide.reveal != E.guide.reveal || oldGuide.first != E.guide.first || oldGuide.end != E.guide.end || oldGuide.column != E.guide.column || oldGuide.phase != E.guide.phase;
     if (textChanged && E.mode != MODE_SEARCH) E.matchY = E.matchX = -1;
@@ -10816,7 +11597,7 @@ static void editorMouseScrollSteps(int key, int steps) {
 static void editorMouseScroll(int key){editorMouseScrollSteps(key,1);}
 
 static int editorCanBatchVertical(void) {
-    return E.filename && !E.textSearchJob.active && !E.mdOutlineFocus &&
+    return E.filename && !editorHtmlRendered() && !E.textSearchJob.active && !E.mdOutlineFocus &&
         G.mousex <= G.screencols - editorOutlineWidth() && !E.hexView &&
         E.mode == MODE_NORMAL && !E.mousePanX && !mouseHeld &&
         G.screenrows > 0 && G.screencols > 0 && G.mousey >= 2 && G.mousey <= G.screenrows + 1;
@@ -11345,6 +12126,787 @@ static char *mdNavPath(const char *path){
     size_t n=(size_t)(slash-base)+1,m=strlen(path);if(n+m>=PATH_MAX){free(resolved);errno=ENAMETOOLONG;return NULL;}
     char joined[PATH_MAX];memcpy(joined,base,n);memcpy(joined+n,path,m+1);free(resolved);return realpath(joined,NULL);
 }
+/* HTML preview uses the source buffer's HTML tree and a bounded CSS cascade.
+   A preview owns only the terminal rows, so scrolling does not reparse it. */
+#define HTML_PREVIEW_OUTPUT_BYTES (4u * 1024u * 1024u)
+#define HTML_PREVIEW_LINES 12000
+#define HTML_PREVIEW_RULES 512
+#define HTML_PREVIEW_CELLS 300000
+
+typedef struct htmlSpan { const char *text; size_t length; } htmlSpan;
+typedef struct htmlElement {
+    htmlSpan tag, id, classes;
+    const struct htmlElement *parent;
+    int listIndex;
+} htmlElement;
+
+enum htmlProperty {
+    HTML_FG, HTML_BG, HTML_BOLD, HTML_ITALIC, HTML_UNDERLINE, HTML_STRIKE,
+    HTML_ALIGN, HTML_DISPLAY, HTML_PRE, HTML_MARGIN_TOP, HTML_MARGIN_BOTTOM,
+    HTML_PADDING_LEFT, HTML_PROPERTIES
+};
+enum { HTML_INLINE, HTML_BLOCK, HTML_HIDDEN };
+enum { HTML_LEFT, HTML_CENTER, HTML_RIGHT };
+
+typedef struct htmlDeclarations {
+    unsigned present, important;
+    int value[HTML_PROPERTIES];
+} htmlDeclarations;
+typedef struct htmlRule {
+    char selector[160];
+    htmlDeclarations declarations;
+} htmlRule;
+typedef struct htmlRenderer {
+    htmlPreview *preview;
+    const char *source;
+    size_t length, cssBytes, outputBytes;
+    TSParser *css;
+    htmlRule *rules;
+    size_t rulesUsed;
+    int64_t deadline;
+    abuf line;
+    int columns, indent, lineIndent, align, background, blockBackground, gap, space;
+    int lastFg, lastBg, lastAttrs;
+    int cssFiles;
+    TSPoint point;
+    size_t lineFirst;
+    int synthetic;
+} htmlRenderer;
+
+static htmlSpan htmlTrim(htmlSpan value) {
+    while (value.length && isspace((unsigned char)*value.text)) { value.text++; value.length--; }
+    while (value.length && isspace((unsigned char)value.text[value.length-1])) value.length--;
+    return value;
+}
+
+static int htmlEqual(htmlSpan value, const char *word) {
+    return value.length == strlen(word) && !strncasecmp(value.text, word, value.length);
+}
+
+static htmlSpan htmlNodeSpan(TSNode node, const char *source, size_t length) {
+    if (ts_node_is_null(node)) return (htmlSpan){"",0};
+    uint32_t first = ts_node_start_byte(node), end = ts_node_end_byte(node);
+    return first <= end && end <= length ? (htmlSpan){source+first,end-first} : (htmlSpan){"",0};
+}
+
+static TSNode htmlChild(TSNode node, const char *type) {
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        if (!strcmp(ts_node_type(child), type)) return child;
+    }
+    return (TSNode){0};
+}
+
+static TSNode htmlAttributeNode(const htmlRenderer *doc, TSNode start, const char *name) {
+    uint32_t count = ts_node_named_child_count(start);
+    for (uint32_t i = 1; i < count; i++) {
+        TSNode attr = ts_node_named_child(start, i);
+        if (strcmp(ts_node_type(attr), "attribute") ||
+            !htmlEqual(htmlNodeSpan(ts_node_named_child(attr,0),doc->source,doc->length),name)) continue;
+        TSNode value = ts_node_named_child(attr, 1);
+        if (!ts_node_is_null(value) && !strcmp(ts_node_type(value), "quoted_attribute_value"))
+            value = ts_node_named_child(value, 0);
+        return value;
+    }
+    return (TSNode){0};
+}
+
+static htmlSpan htmlAttribute(const htmlRenderer *doc, TSNode start, const char *name) {
+    return htmlNodeSpan(htmlAttributeNode(doc,start,name),doc->source,doc->length);
+}
+
+static int htmlHexValue(unsigned char c) {
+    if (c >= '0' && c <= '9') return c-'0';
+    c = (unsigned char)tolower(c);
+    return c >= 'a' && c <= 'f' ? c-'a'+10 : -1;
+}
+
+static int htmlColor(htmlSpan value) {
+    static const struct { const char *name; int rgb; } colors[] = {
+        {"black",0x000000},{"white",0xffffff},{"red",0xff0000},{"green",0x008000},
+        {"blue",0x0000ff},{"yellow",0xffff00},{"orange",0xffa500},{"purple",0x800080},
+        {"gray",0x808080},{"grey",0x808080},{"silver",0xc0c0c0},{"teal",0x008080},
+        {"cyan",0x00ffff},{"aqua",0x00ffff},{"magenta",0xff00ff},{"fuchsia",0xff00ff},
+        {"rebeccapurple",0x663399},{"lime",0x00ff00},{"navy",0x000080},{"pink",0xffc0cb},
+        {"maroon",0x800000},{"olive",0x808000},{"tomato",0xff6347},{"coral",0xff7f50},
+        {"steelblue",0x4682b4},{"gold",0xffd700},{"whitesmoke",0xf5f5f5}
+    };
+    if (value.length && *value.text == '#' && (value.length == 4 || value.length == 7)) {
+        int rgb = 0;
+        for (size_t i = 1; i < value.length; i++) {
+            int digit = htmlHexValue((unsigned char)value.text[i]);
+            if (digit < 0) return -2;
+            rgb = value.length == 4 ? (rgb << 8) | digit*17 : (rgb << 4) | digit;
+        }
+        return rgb;
+    }
+    if (value.length > 5 && value.length < 48 && !strncasecmp(value.text,"rgb(",4)) {
+        char text[48];
+        memcpy(text,value.text,value.length); text[value.length]='\0';
+        unsigned red, green, blue;
+        int used = 0;
+        if (sscanf(text+4," %3u , %3u , %3u )%n",&red,&green,&blue,&used) == 3 &&
+            used && (size_t)used+4 == value.length && red <= 255 && green <= 255 && blue <= 255)
+            return (int)(red<<16 | green<<8 | blue);
+    }
+    for (size_t i=0;i<sizeof(colors)/sizeof(*colors);i++)
+        if (htmlEqual(value,colors[i].name)) return colors[i].rgb;
+    return htmlEqual(value,"transparent") || htmlEqual(value,"initial") ? -1 : -2;
+}
+
+static void htmlSetDeclaration(htmlDeclarations *decl, int property, int value, int important) {
+    unsigned bit = 1u << property;
+    if (!important && (decl->important & bit)) return;
+    decl->present |= bit;
+    if (important) decl->important |= bit;
+    decl->value[property] = value;
+}
+
+static void htmlAddDeclaration(htmlDeclarations *decl, htmlSpan name, htmlSpan value, int important) {
+    static const char *const names[] = {
+        "color","background-color","font-weight","font-style","text-decoration-line",NULL,
+        "text-align","display","white-space","margin-top","margin-bottom","padding-left"
+    };
+    name=htmlTrim(name); value=htmlTrim(value);
+    if (!value.length) return;
+    int property=0, n=0;
+    while (property < HTML_PROPERTIES && (!names[property] || !htmlEqual(name,names[property]))) property++;
+    if (htmlEqual(name,"background")) property=HTML_BG;
+    if (htmlEqual(name,"text-decoration")) property=HTML_UNDERLINE;
+    switch (property) {
+        case HTML_FG: case HTML_BG:
+            n=htmlColor(value);
+            if (n < -1) return;
+            break;
+        case HTML_BOLD:
+            if (htmlEqual(value,"bold") || htmlEqual(value,"bolder")) n=1;
+            else if (value.length==3 && value.text[0]>='1' && value.text[0]<='9' &&
+                     value.text[1]=='0' && value.text[2]=='0') n=value.text[0]>='6';
+            else if (!htmlEqual(value,"normal") && !htmlEqual(value,"lighter")) return;
+            break;
+        case HTML_ITALIC:
+            n=htmlEqual(value,"italic") || htmlEqual(value,"oblique");
+            if (!n && !htmlEqual(value,"normal")) return;
+            break;
+        case HTML_UNDERLINE: {
+            int strike=0;
+            htmlSpan rest=value;
+            while (rest.length) {
+                size_t end=0;
+                while (end<rest.length && !isspace((unsigned char)rest.text[end])) end++;
+                htmlSpan token={rest.text,end};
+                if (htmlEqual(token,"underline")) n=1;
+                else if (htmlEqual(token,"line-through")) strike=1;
+                else if (!htmlEqual(token,"none")) return;
+                rest=htmlTrim((htmlSpan){rest.text+end,rest.length-end});
+            }
+            htmlSetDeclaration(decl,HTML_STRIKE,strike,important);
+            break;
+        }
+        case HTML_ALIGN:
+            if (htmlEqual(value,"center")) n=HTML_CENTER;
+            else if (htmlEqual(value,"right") || htmlEqual(value,"end")) n=HTML_RIGHT;
+            else if (!htmlEqual(value,"left") && !htmlEqual(value,"start")) return;
+            break;
+        case HTML_DISPLAY:
+            if (htmlEqual(value,"none")) n=HTML_HIDDEN;
+            else if (htmlEqual(value,"block") || htmlEqual(value,"list-item")) n=HTML_BLOCK;
+            else if (!htmlEqual(value,"inline") && !htmlEqual(value,"inline-block")) return;
+            break;
+        case HTML_PRE:
+            n=htmlEqual(value,"pre") || htmlEqual(value,"pre-wrap");
+            if (!n && !htmlEqual(value,"normal")) return;
+            break;
+        case HTML_MARGIN_TOP: case HTML_MARGIN_BOTTOM: case HTML_PADDING_LEFT: {
+            size_t end=0;
+            while (end<value.length && end<5 && isdigit((unsigned char)value.text[end]))
+                n=n*10+(value.text[end++]-'0');
+            if (!end) return;
+            if (htmlEqual((htmlSpan){value.text+end,value.length-end},"px"))
+                n=(n+(property==HTML_PADDING_LEFT?4:8))/(property==HTML_PADDING_LEFT?8:16);
+            else if (end!=value.length || n) return;
+            n=n>8?8:n;
+            break;
+        }
+        default: return;
+    }
+    htmlSetDeclaration(decl,property,n,important);
+}
+
+static htmlDeclarations htmlInlineCss(htmlSpan text) {
+    htmlDeclarations decl={0};
+    while (text.length) {
+        size_t end=0, colon=SIZE_MAX;
+        while (end<text.length && text.text[end]!=';') {
+            if (text.text[end]==':' && colon==SIZE_MAX) colon=end;
+            end++;
+        }
+        if (colon!=SIZE_MAX) {
+            htmlSpan value=htmlTrim((htmlSpan){text.text+colon+1,end-colon-1});
+            const char *bang=memchr(value.text,'!',value.length);
+            int important=0;
+            if (bang) {
+                size_t offset=(size_t)(bang-value.text);
+                important=htmlEqual(htmlTrim((htmlSpan){bang+1,value.length-offset-1}),"important");
+                if (important) value.length=offset;
+            }
+            htmlAddDeclaration(&decl,(htmlSpan){text.text,colon},value,important);
+        }
+        size_t consumed=end+(end<text.length);
+        text.text+=consumed; text.length-=consumed;
+    }
+    return decl;
+}
+
+static const char *htmlCssRead(void *payload, uint32_t offset, TSPoint point, uint32_t *length) {
+    (void)point;
+    const htmlSpan *style=payload;
+    *length=offset<style->length?(uint32_t)(style->length-offset):0;
+    return *length?style->text+offset:"";
+}
+
+static void htmlLoadCss(htmlRenderer *doc, htmlSpan text) {
+    if (!text.length || text.length > HTML_PREVIEW_BYTES-doc->cssBytes || editorNowMs()>=doc->deadline) return;
+    if (!doc->css) {
+        doc->css=ts_parser_new();
+        if (!doc->css || !ts_parser_set_language(doc->css,tree_sitter_css())) {
+            if (doc->css) ts_parser_delete(doc->css);
+            doc->css=NULL;
+            return;
+        }
+    }
+    doc->cssBytes+=text.length;
+    int64_t remaining=doc->deadline-editorNowMs();
+    if (remaining<=0) return;
+    TSInput input={.payload=&text,.read=htmlCssRead,.encoding=TSInputEncodingUTF8};
+    TSTree *tree=editorParseWithBudget(doc->css,NULL,input,(int)remaining,0);
+    if (!tree) return;
+    TSNode root=ts_tree_root_node(tree);
+    uint32_t count=ts_node_named_child_count(root);
+    for (uint32_t i=0;i<count && doc->rulesUsed<HTML_PREVIEW_RULES;i++) {
+        TSNode rule=ts_node_named_child(root,i);
+        if (strcmp(ts_node_type(rule),"rule_set")) continue;
+        TSNode selectors=htmlChild(rule,"selectors"), block=htmlChild(rule,"block");
+        if (ts_node_is_null(selectors)||ts_node_is_null(block)) continue;
+        htmlDeclarations decl={0};
+        uint32_t declarations=ts_node_named_child_count(block);
+        for (uint32_t j=0;j<declarations;j++) {
+            TSNode node=ts_node_named_child(block,j);
+            if (strcmp(ts_node_type(node),"declaration")) continue;
+            TSNode prop=htmlChild(node,"property_name");
+            if (ts_node_is_null(prop)) continue;
+            htmlSpan name=htmlNodeSpan(prop,text.text,text.length), raw=htmlNodeSpan(node,text.text,text.length);
+            size_t offset=(size_t)(name.text-raw.text)+name.length;
+            if (offset>=raw.length) continue;
+            const char *colon=memchr(raw.text+offset,':',raw.length-offset);
+            if (!colon) continue;
+            TSNode flag=htmlChild(node,"important");
+            int important=!ts_node_is_null(flag);
+            size_t end=important?(size_t)(ts_node_start_byte(flag)-ts_node_start_byte(node)):raw.length;
+            const char *value=colon+1;
+            size_t start=(size_t)(value-raw.text);
+            if (end<=start) continue;
+            if (raw.text[end-1]==';') end--;
+            htmlAddDeclaration(&decl,name,(htmlSpan){value,end-start},important);
+        }
+        if (!decl.present) continue;
+        uint32_t n=ts_node_named_child_count(selectors);
+        for (uint32_t j=0;j<n && doc->rulesUsed<HTML_PREVIEW_RULES;j++) {
+            TSNode node=ts_node_named_child(selectors,j);
+            if (!strcmp(ts_node_type(node),"comment")) continue;
+            htmlSpan selector=htmlTrim(htmlNodeSpan(node,text.text,text.length));
+            if (!selector.length || selector.length>=sizeof(doc->rules[0].selector)) continue;
+            htmlRule *out=&doc->rules[doc->rulesUsed++];
+            memcpy(out->selector,selector.text,selector.length);
+            out->selector[selector.length]='\0';
+            out->declarations=decl;
+        }
+    }
+    ts_tree_delete(tree);
+}
+
+static void htmlLinkedCss(htmlRenderer *doc, TSNode tag) {
+    htmlSpan rel=htmlTrim(htmlAttribute(doc,tag,"rel")), href=htmlTrim(htmlAttribute(doc,tag,"href"));
+    if (!htmlEqual(rel,"stylesheet") || !href.length || href.length>=PATH_MAX || doc->cssFiles>=8 ||
+        doc->cssBytes>=HTML_PREVIEW_BYTES) return;
+    char ref[PATH_MAX], decoded[PATH_MAX];
+    memcpy(ref,href.text,href.length); ref[href.length]='\0';
+    if (ref[0]=='/' || mdNavExternal(ref)!=0 || strchr(ref,'?') || strchr(ref,'#') ||
+        !mdNavDecode(ref,decoded,sizeof(decoded)) || decoded[0]=='/') return;
+    char *path=mdNavPath(decoded);
+    if (!path) return;
+    int fd=open(path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
+    free(path);
+    if (fd<0) return;
+    struct stat info;
+    if (!fstat(fd,&info) && S_ISREG(info.st_mode) && info.st_size>0 &&
+        (uintmax_t)info.st_size<=HTML_PREVIEW_BYTES-doc->cssBytes) {
+        doc->cssFiles++;
+        size_t length=(size_t)info.st_size, used=0;
+        char *data=xmalloc(length);
+        while (used<length) {
+            ssize_t n=read(fd,data+used,length-used);
+            if (n<0 && errno==EINTR) continue;
+            if (n<=0) break;
+            used+=(size_t)n;
+        }
+        if (used==length) htmlLoadCss(doc,(htmlSpan){data,length});
+        free(data);
+    }
+    close(fd);
+}
+
+static void htmlCollectCss(htmlRenderer *doc, TSNode node, int depth) {
+    if (depth>=80 || editorNowMs()>=doc->deadline || doc->cssBytes>=HTML_PREVIEW_BYTES) return;
+    const char *type=ts_node_type(node);
+    if (!strcmp(type,"style_element")) {
+        htmlLoadCss(doc,htmlNodeSpan(htmlChild(node,"raw_text"),doc->source,doc->length));
+        return;
+    }
+    if (!strcmp(type,"script_element")) return;
+    if (!strcmp(type,"start_tag") || !strcmp(type,"self_closing_tag")) {
+        if (htmlEqual(htmlNodeSpan(ts_node_named_child(node,0),doc->source,doc->length),"link"))
+            htmlLinkedCss(doc,node);
+        return;
+    }
+    if (strcmp(type,"document") && strcmp(type,"element") && strcmp(type,"ERROR")) return;
+    uint32_t count=ts_node_named_child_count(node);
+    for (uint32_t i=0;i<count;i++) htmlCollectCss(doc,ts_node_named_child(node,i),depth+1);
+}
+
+static int htmlHasClass(htmlSpan list, htmlSpan name) {
+    while ((list=htmlTrim(list)).length) {
+        size_t n=0;
+        while (n<list.length && !isspace((unsigned char)list.text[n])) n++;
+        if (n==name.length && !memcmp(list.text,name.text,n)) return 1;
+        list.text+=n; list.length-=n;
+    }
+    return 0;
+}
+
+static int htmlMatchCompound(htmlSpan selector, const htmlElement *element) {
+    size_t i=0;
+    int rank=0;
+    char prefix=0;
+    while (i<selector.length) {
+        if (selector.text[i]=='.' || selector.text[i]=='#') prefix=selector.text[i++];
+        else if (selector.text[i]=='*' && i==0) { i++; continue; }
+        else if (i) return -1;
+        size_t first=i;
+        while (i<selector.length && (isalnum((unsigned char)selector.text[i]) ||
+              selector.text[i]=='-' || selector.text[i]=='_')) i++;
+        size_t n=i-first;
+        if (!n) return -1;
+        htmlSpan value={selector.text+first,n};
+        if (prefix=='#') {
+            if (element->id.length!=n || memcmp(element->id.text,value.text,n)) return -1;
+            rank+=65536;
+        } else if (prefix=='.') {
+            if (!htmlHasClass(element->classes,value)) return -1;
+            rank+=256;
+        } else {
+            if (element->tag.length!=n || strncasecmp(element->tag.text,value.text,n)) return -1;
+            rank++;
+        }
+    }
+    return rank;
+}
+
+static int htmlMatchSelector(htmlSpan selector, const htmlElement *element, int budget, int *probes) {
+    if (!element || !budget || --*probes<0) return -1;
+    selector=htmlTrim(selector);
+    size_t split=selector.length;
+    while (split && selector.text[split-1]!='>' && !isspace((unsigned char)selector.text[split-1])) split--;
+    if (split==selector.length) return -1;
+    int rank=htmlMatchCompound((htmlSpan){selector.text+split,selector.length-split},element);
+    if (rank<0 || !split) return rank;
+    htmlSpan left=htmlTrim((htmlSpan){selector.text,split});
+    if (!left.length) return -1;
+    int child=left.text[left.length-1]=='>';
+    if (child) left.length--;
+    for (element=element->parent;element && *probes>0;element=element->parent) {
+        int rest=htmlMatchSelector(left,element,budget-1,probes);
+        if (rest>=0) return rank+rest;
+        if (child) break;
+    }
+    return -1;
+}
+
+static void htmlCascade(int style[HTML_PROPERTIES], int rank[HTML_PROPERTIES],
+                        htmlDeclarations decl, int specificity) {
+    for (int i=0;i<HTML_PROPERTIES;i++) {
+        unsigned bit=1u<<i;
+        if (!(decl.present&bit)) continue;
+        int priority=specificity+((decl.important&bit)?1<<28:0);
+        if (priority<rank[i]) continue;
+        rank[i]=priority; style[i]=decl.value[i];
+    }
+}
+
+static void htmlColorSequence(abuf *line, int color, int background) {
+    char seq[32];
+    int n= color<0 ? snprintf(seq,sizeof(seq),"\x1b[%dm",background?49:39) :
+        snprintf(seq,sizeof(seq),"\x1b[%d;2;%d;%d;%dm",background?48:38,
+                 (color>>16)&255,(color>>8)&255,color&255);
+    abAppend(line,seq,(size_t)n);
+}
+
+static int htmlStyleAttrs(const int style[HTML_PROPERTIES]) {
+    return (style[HTML_BOLD]?MD_BOLD:0) | (style[HTML_ITALIC]?MD_ITALIC:0) |
+        (style[HTML_UNDERLINE]?MD_UNDERLINE:0) | (style[HTML_STRIKE]?MD_STRIKE:0);
+}
+
+static void htmlCellStyle(htmlRenderer *doc, const int style[HTML_PROPERTIES]) {
+    int attrs=htmlStyleAttrs(style);
+    if (doc->lastFg!=style[HTML_FG]) {
+        if (style[HTML_FG]<0) abAppend(&doc->line,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
+        else htmlColorSequence(&doc->line,style[HTML_FG],0);
+        doc->lastFg=style[HTML_FG];
+    }
+    if (doc->lastBg!=style[HTML_BG]) {
+        if (style[HTML_BG]<0) abAppend(&doc->line,MOCHA_BASE_BG,sizeof(MOCHA_BASE_BG)-1);
+        else htmlColorSequence(&doc->line,style[HTML_BG],1);
+        doc->lastBg=style[HTML_BG];
+    }
+    if (doc->lastAttrs!=attrs) {
+        abAppend(&doc->line,"\x1b[22;23;24;29m",sizeof("\x1b[22;23;24;29m")-1);
+        if (attrs&MD_BOLD) abAppend(&doc->line,"\x1b[1m",4);
+        if (attrs&MD_ITALIC) abAppend(&doc->line,"\x1b[3m",4);
+        if (attrs&MD_UNDERLINE) abAppend(&doc->line,"\x1b[4m",4);
+        if (attrs&MD_STRIKE) abAppend(&doc->line,"\x1b[9m",4);
+        doc->lastAttrs=attrs;
+    }
+}
+
+static htmlPreviewLine *htmlAddLine(htmlRenderer *doc) {
+    htmlPreview *preview=doc->preview;
+    if (preview->count>=HTML_PREVIEW_LINES) {
+        preview->limited=1;
+        return NULL;
+    }
+    if (preview->count==preview->capacity) {
+        preview->capacity=editorGrowCapacity(preview->capacity,preview->count+1);
+        preview->lines=xrealloc(preview->lines,preview->capacity*sizeof(*preview->lines));
+    }
+    htmlPreviewLine *line=&preview->lines[preview->count++];
+    *line=(htmlPreviewLine){.first=preview->cellCount,.end=preview->cellCount,
+        .firstSource=(int)doc->point.row,.lastSource=(int)doc->point.row};
+    return line;
+}
+
+static void htmlFinishLine(htmlRenderer *doc, int allowEmpty) {
+    doc->space=0;
+    if (!doc->columns && !allowEmpty) return;
+    htmlPreviewLine *line=htmlAddLine(doc);
+    if (line && doc->columns) {
+        abuf *row=&line->paint;
+        line->first=doc->lineFirst; line->end=doc->preview->cellCount;
+        line->firstSource=(int)doc->preview->cells[line->first].source.row;
+        line->lastSource=(int)doc->preview->cells[line->end-1].source.row;
+        row->cap=64;
+        row->b=xmalloc(row->cap);
+        int rest=doc->preview->width-doc->lineIndent-doc->columns;
+        int leading=doc->align==HTML_CENTER ? rest/2 : doc->align==HTML_RIGHT ? rest : 0;
+        if (doc->background>=0) htmlColorSequence(row,doc->background,1);
+        editorDrawSpaces(row,doc->lineIndent+leading);
+        line->prefix=row->len;
+        line->leading=doc->lineIndent+leading;
+        abAppend(row,doc->line.b,doc->line.len);
+        if (doc->background>=0) {
+            htmlColorSequence(row,doc->background,1);
+            editorDrawSpaces(row,rest-leading);
+        }
+        abAppend(row,MOCHA_EDITOR_STYLE,sizeof(MOCHA_EDITOR_STYLE)-1);
+        if (row->len>HTML_PREVIEW_OUTPUT_BYTES-doc->outputBytes) {
+            free(row->b);
+            doc->preview->count--;
+            doc->preview->cellCount=doc->lineFirst;
+            doc->preview->limited=1;
+        } else doc->outputBytes+=row->len;
+    } else if (!line && doc->columns) doc->preview->cellCount=doc->lineFirst;
+    doc->columns=0; doc->line.len=0;
+    doc->lastFg=doc->lastBg=-2; doc->lastAttrs=0;
+}
+
+static void htmlPutCell(htmlRenderer *doc, const int style[HTML_PROPERTIES], const char *s, int n, int columns) {
+    htmlPreview *page=doc->preview;
+    if (page->limited || page->cellCount>=HTML_PREVIEW_CELLS) { page->limited=1; return; }
+    int width=doc->preview->width;
+    if (columns>width) { s="?"; n=columns=1; }
+    if (doc->columns && doc->lineIndent+doc->columns+columns>width) htmlFinishLine(doc,0);
+    if (!doc->columns) {
+        while (doc->gap>0) { if (!htmlAddLine(doc)) return; doc->gap--; }
+        doc->lineFirst=page->cellCount;
+        doc->lineIndent=doc->indent<width-columns?doc->indent:width-columns;
+        doc->align=style[HTML_ALIGN];
+        doc->background=doc->blockBackground;
+        doc->lastBg=doc->background;
+    }
+    /* A line can contain text from multiple source rows. Give each run a
+       complete style so the editor can draw either side of a revealed row. */
+    if (doc->columns && page->cellCount && page->cells[page->cellCount-1].source.row!=doc->point.row) {
+        doc->lastFg=doc->lastBg=-2;
+        doc->lastAttrs=-1;
+    }
+    if (page->cellCount==page->cellCapacity) {
+        page->cellCapacity=editorGrowCapacity(page->cellCapacity,page->cellCount+1);
+        page->cells=xrealloc(page->cells,page->cellCapacity*sizeof(*page->cells));
+    }
+    page->cells[page->cellCount++]=(htmlPreviewCell){doc->point,doc->columns,doc->line.len};
+    htmlCellStyle(doc,style);
+    abAppend(&doc->line,s,(size_t)n);
+    doc->columns+=columns;
+}
+
+static int htmlWordWidth(const char *s, int length, int limit) {
+    int width=0;
+    while (length && width<=limit && !isspace((unsigned char)*s)) {
+        int cells, cp;
+        int n=utf8Unit(s,length,width,&cells,&cp);
+        s+=n; length-=n; width+=cells;
+    }
+    return width;
+}
+
+static void htmlText(htmlRenderer *doc, htmlSpan span, const int style[HTML_PROPERTIES]) {
+    int length=(int)span.length;
+    for (int i=0;i<length && !doc->preview->limited;) {
+        int cp, columns;
+        int bytes=utf8Unit(span.text+i,length-i,doc->columns,&columns,&cp);
+        if (cp>=0 && cp<128 && isspace((unsigned char)cp)) {
+            if (style[HTML_PRE]) {
+                if (cp=='\n') htmlFinishLine(doc,1);
+                else if (cp!='\r') {
+                    for (int k=0;k<columns;k++) htmlPutCell(doc,style," ",1,1);
+                }
+            } else if (doc->columns) doc->space=1;
+            if (!doc->synthetic) {
+                if (cp=='\n') { doc->point.row++; doc->point.column=0; }
+                else doc->point.column+=(uint32_t)bytes;
+            }
+            i+=bytes;
+            continue;
+        }
+        if (doc->space && doc->columns) {
+            int room=doc->preview->width-doc->lineIndent;
+            int word=htmlWordWidth(span.text+i,length-i,room);
+            if (doc->columns+1+word>room) htmlFinishLine(doc,0);
+            else {
+                TSPoint point=doc->point;
+                /* Collapsed whitespace has no independent source caret. */
+                doc->point=doc->preview->cells[doc->preview->cellCount-1].source;
+                htmlPutCell(doc,style," ",1,1);
+                doc->point=point;
+            }
+        }
+        doc->space=0;
+        if (utf8Width(cp)<1) htmlPutCell(doc,style,"?",1,1);
+        else htmlPutCell(doc,style,span.text+i,bytes,columns);
+        if (!doc->synthetic) doc->point.column+=(uint32_t)bytes;
+        i+=bytes;
+    }
+}
+
+static void htmlSyntheticText(htmlRenderer *doc, htmlSpan span, const int style[HTML_PROPERTIES]) {
+    doc->synthetic=1;
+    htmlText(doc,span,style);
+    doc->synthetic=0;
+}
+
+static void htmlEntity(htmlRenderer *doc, htmlSpan span, const int style[HTML_PROPERTIES]) {
+    static const struct { const char *name; int cp; } entities[] = {
+        {"&amp;",'&'},{"&lt;",'<'},{"&gt;",'>'},{"&quot;",'"'},{"&apos;",'\''},
+        {"&nbsp;",0xa0},{"&copy;",0xa9},{"&reg;",0xae},{"&ndash;",0x2013},
+        {"&mdash;",0x2014},{"&hellip;",0x2026},{"&bull;",0x2022}
+    };
+    int cp=-1;
+    if (span.length>3 && span.text[1]=='#' && span.text[span.length-1]==';') {
+        size_t i=2;
+        int hex=span.text[i]=='x' || span.text[i]=='X';
+        if (hex) i++;
+        cp=i<span.length-1?0:-1;
+        for (;cp>=0 && i<span.length-1;i++) {
+            int digit=htmlHexValue((unsigned char)span.text[i]);
+            if (digit<0 || digit>=(hex?16:10) || cp>0x10ffff/(hex?16:10)) cp=-1;
+            else cp=cp*(hex?16:10)+digit;
+        }
+    } else {
+        for (size_t i=0;i<sizeof(entities)/sizeof(*entities);i++) {
+            size_t n=strlen(entities[i].name);
+            if (n==span.length && !memcmp(span.text,entities[i].name,n)) { cp=entities[i].cp; break; }
+        }
+    }
+    char utf8[4];
+    int bytes= cp>=0 && utf8Width(cp)>0 ? utf8Encode(cp,utf8) : 0;
+    if (bytes) htmlSyntheticText(doc,(htmlSpan){utf8,(size_t)bytes},style);
+    else htmlText(doc,span,style);
+}
+
+static void htmlChildren(htmlRenderer *doc, TSNode node, htmlElement *parent,
+                         const int style[HTML_PROPERTIES], int depth);
+
+static void htmlRenderNode(htmlRenderer *doc, TSNode node, htmlElement *parent,
+                           const int inherited[HTML_PROPERTIES], int depth) {
+    if (doc->preview->limited) return;
+    if (depth>80 || editorNowMs()>=doc->deadline) { doc->preview->limited=1; return; }
+    doc->point=ts_node_start_point(node);
+    const char *kind=ts_node_type(node);
+    if (!strcmp(kind,"text")) { htmlText(doc,htmlNodeSpan(node,doc->source,doc->length),inherited); return; }
+    if (!strcmp(kind,"entity")) { htmlEntity(doc,htmlNodeSpan(node,doc->source,doc->length),inherited); return; }
+    if (!strcmp(kind,"document") || !strcmp(kind,"ERROR")) {
+        htmlChildren(doc,node,parent,inherited,depth);
+        return;
+    }
+    int element=!strcmp(kind,"element");
+    if (!element && strcmp(kind,"start_tag") && strcmp(kind,"self_closing_tag")) return;
+    TSNode start=element?ts_node_named_child(node,0):node;
+    if (ts_node_is_null(start)) return;
+    htmlSpan tag=htmlNodeSpan(htmlChild(start,"tag_name"),doc->source,doc->length);
+    if (!tag.length) { if (element) htmlChildren(doc,node,parent,inherited,depth); return; }
+    if (htmlEqual(tag,"head") || htmlEqual(tag,"title") || htmlEqual(tag,"template") || htmlEqual(tag,"meta") ||
+        htmlEqual(tag,"link") || htmlEqual(tag,"script") || htmlEqual(tag,"style")) return;
+    htmlElement current={.tag=tag,.id=htmlAttribute(doc,start,"id"),
+                         .classes=htmlAttribute(doc,start,"class"),.parent=parent};
+    int style[HTML_PROPERTIES], ranks[HTML_PROPERTIES]={0};
+    memcpy(style,inherited,sizeof(style));
+    style[HTML_DISPLAY]=HTML_INLINE;
+    style[HTML_MARGIN_TOP]=style[HTML_MARGIN_BOTTOM]=style[HTML_PADDING_LEFT]=0;
+    int heading=tag.length==2 && tolower((unsigned char)tag.text[0])=='h' && tag.text[1]>='1' && tag.text[1]<='6';
+    static const char *const blocks[]={"html","body","p","div","section","article","main","header","footer",
+        "nav","aside","blockquote","pre","ul","ol","li","dl","dt","dd","table","caption","thead","tbody","tfoot","tr","hr"};
+    for (size_t i=0;i<sizeof(blocks)/sizeof(*blocks);i++)
+        if (htmlEqual(tag,blocks[i])) { style[HTML_DISPLAY]=HTML_BLOCK; break; }
+    if (heading || htmlEqual(tag,"p") || htmlEqual(tag,"pre") || htmlEqual(tag,"blockquote"))
+        style[HTML_MARGIN_TOP]=style[HTML_MARGIN_BOTTOM]=1;
+    if (heading) { style[HTML_DISPLAY]=HTML_BLOCK; style[HTML_BOLD]=1; style[HTML_FG]=0xcba6f7; }
+    if (htmlEqual(tag,"strong") || htmlEqual(tag,"b") || htmlEqual(tag,"th")) style[HTML_BOLD]=1;
+    if (htmlEqual(tag,"em") || htmlEqual(tag,"i")) style[HTML_ITALIC]=1;
+    if (htmlEqual(tag,"s") || htmlEqual(tag,"del")) style[HTML_STRIKE]=1;
+    if (htmlEqual(tag,"u") || htmlEqual(tag,"a")) style[HTML_UNDERLINE]=1;
+    if (htmlEqual(tag,"a")) style[HTML_FG]=0x89b4fa;
+    if (htmlEqual(tag,"pre")) style[HTML_PRE]=1;
+    if (htmlEqual(tag,"code") || htmlEqual(tag,"kbd")) style[HTML_FG]=0xa6e3a1;
+    int list=htmlEqual(tag,"ul") || htmlEqual(tag,"ol") || htmlEqual(tag,"blockquote");
+    if (list) style[HTML_PADDING_LEFT]=2;
+    for (size_t i=0;i<doc->rulesUsed;i++) {
+        const htmlRule *rule=&doc->rules[i];
+        int probes=96;
+        int rank=htmlMatchSelector((htmlSpan){rule->selector,strlen(rule->selector)},&current,12,&probes);
+        if (rank>=0) htmlCascade(style,ranks,rule->declarations,rank);
+    }
+    htmlSpan inlineStyle=htmlAttribute(doc,start,"style");
+    if (inlineStyle.length) htmlCascade(style,ranks,htmlInlineCss(inlineStyle),1<<24);
+    if (style[HTML_DISPLAY]==HTML_HIDDEN) return;
+    if (htmlEqual(tag,"br")) htmlFinishLine(doc,1);
+
+    int block=style[HTML_DISPLAY]==HTML_BLOCK, indent=doc->indent, background=doc->blockBackground;
+    if (block) {
+        htmlFinishLine(doc,0);
+        if (doc->preview->count && style[HTML_MARGIN_TOP]>doc->gap) doc->gap=style[HTML_MARGIN_TOP];
+        doc->indent+=style[HTML_PADDING_LEFT];
+        doc->blockBackground=style[HTML_BG];
+    }
+    if (htmlEqual(tag,"li")) {
+        char marker[32]="• ";
+        if (parent && htmlEqual(parent->tag,"ol"))
+            snprintf(marker,sizeof(marker),"%d. ",++parent->listIndex);
+        htmlSyntheticText(doc,(htmlSpan){marker,strlen(marker)},style);
+    }
+    if (htmlEqual(tag,"img")) {
+        TSNode alt=htmlAttributeNode(doc,start,"alt");
+        if (!ts_node_is_null(alt)) {
+            doc->point=ts_node_start_point(alt);
+            htmlText(doc,htmlNodeSpan(alt,doc->source,doc->length),style);
+        }
+    }
+    if (htmlEqual(tag,"hr")) {
+        int cols=doc->preview->width-doc->indent;
+        for (int i=0;i<cols;i++) htmlPutCell(doc,style,"─",3,1);
+    }
+    if (element) htmlChildren(doc,node,&current,style,depth);
+    if (htmlEqual(tag,"td") || htmlEqual(tag,"th")) {
+        doc->point=ts_node_end_point(node);
+        htmlSyntheticText(doc,(htmlSpan){"  │  ",strlen("  │  ")},style);
+    }
+    if (block) {
+        htmlFinishLine(doc,0);
+        if (doc->preview->count && style[HTML_MARGIN_BOTTOM]>doc->gap) doc->gap=style[HTML_MARGIN_BOTTOM];
+        doc->indent=indent;
+        doc->blockBackground=background;
+    }
+}
+
+static void htmlChildren(htmlRenderer *doc, TSNode node, htmlElement *parent,
+                         const int style[HTML_PROPERTIES], int depth) {
+    uint32_t end=ts_node_start_byte(node), count=ts_node_named_child_count(node);
+    TSPoint point=ts_node_start_point(node);
+    int element=!strcmp(ts_node_type(node),"element");
+    for (uint32_t i=0;i<count && !doc->preview->limited;i++) {
+        TSNode child=ts_node_named_child(node,i);
+        uint32_t start=ts_node_start_byte(child);
+        if (end<start && start<=doc->length) {
+            const char *gap=doc->source+end;
+            size_t length=start-end;
+            if (!htmlTrim((htmlSpan){gap,length}).length) {
+                doc->point=point;
+                htmlText(doc,(htmlSpan){gap,length},style);
+            }
+        }
+        const char *kind=ts_node_type(child);
+        if (!element || (strcmp(kind,"end_tag") && (i || (strcmp(kind,"start_tag") && strcmp(kind,"self_closing_tag")))))
+            htmlRenderNode(doc,child,parent,style,depth+1);
+        end=ts_node_end_byte(child);
+        point=ts_node_end_point(child);
+    }
+    uint32_t finish=ts_node_end_byte(node);
+    if (end<finish && finish<=doc->length) {
+        htmlSpan tail={doc->source+end,finish-end};
+        if (!htmlTrim(tail).length) { doc->point=point; htmlText(doc,tail,style); }
+    }
+}
+
+static void editorFreeHtmlPreview(void) {
+    if (!E.htmlPreview) return;
+    for (size_t i=0;i<E.htmlPreview->count;i++) free(E.htmlPreview->lines[i].paint.b);
+    free(E.htmlPreview->lines);
+    free(E.htmlPreview->cells);
+    free(E.htmlPreview);
+    E.htmlPreview=NULL;
+}
+
+static void editorBuildHtmlPreview(int width) {
+    editorFreeHtmlPreview();
+    E.htmlPreview=xmalloc(sizeof(*E.htmlPreview));
+    *E.htmlPreview=(htmlPreview){.width=width,.sourceRows=E.numrows,.revision=E.mdRevision};
+    E.htmlRenderAt=0;
+    if (E.syntaxBytes>HTML_PREVIEW_BYTES) {
+        E.htmlPreview->limited=1;
+        return;
+    }
+    char *text=xmalloc(E.syntaxBytes+1);
+    size_t length=0;
+    for (int y=0;y<E.numrows;y++) {
+        erow *r=&E.row[y];
+        memcpy(text+length,r->chars,(size_t)r->size);
+        length+=(size_t)r->size;
+        text[length++]='\n';
+    }
+    text[length]='\0';
+    htmlRenderer doc={.preview=E.htmlPreview,.source=text,.length=length,
+        .rules=xmalloc(HTML_PREVIEW_RULES*sizeof(htmlRule)),.deadline=editorNowMs()+90,
+        .blockBackground=-1,.lastFg=-2,.lastBg=-2};
+    TSNode root=ts_tree_root_node(E.syntaxTree);
+    htmlCollectCss(&doc,root,0);
+    int style[HTML_PROPERTIES]={[HTML_FG]=-1,[HTML_BG]=-1};
+    htmlRenderNode(&doc,root,NULL,style,0);
+    htmlFinishLine(&doc,0);
+    if (doc.css) ts_parser_delete(doc.css);
+    free(doc.line.b);
+    free(doc.rules);
+    free(text);
+}
+
 /* Only local, bounded regular files are read automatically. Image bytes travel
    in-band to the terminal, which also works when SkyVim is running over SSH. */
 #define MD_IMAGE_BYTES (4u * 1024u * 1024u)
@@ -11362,6 +12924,110 @@ static FILE *editorOpenImage(const char *path, struct stat *file) {
     return NULL;
 }
 
+static uint32_t editorImageBigEndian(const unsigned char *bytes) {
+    return (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 | (uint32_t)bytes[2] << 8 | bytes[3];
+}
+
+static unsigned editorExifShort(const unsigned char *p, int little) {
+    return little ? p[0] | (unsigned)p[1] << 8 : (unsigned)p[0] << 8 | p[1];
+}
+
+static uint32_t editorExifLong(const unsigned char *p, int little) {
+    return little ? p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24 :
+                    editorImageBigEndian(p);
+}
+
+static void editorExifText(char *out, size_t capacity, const unsigned char *value, size_t length) {
+    size_t n = 0;
+    while (n < length && n + 1 < capacity && value[n]) {
+        out[n] = value[n] >= 32 && value[n] <= 126 ? (char)value[n] : '?';
+        n++;
+    }
+    while (n && out[n - 1] == ' ') n--;
+    out[n] = '\0';
+}
+
+/* EXIF values larger than four bytes use offsets relative to the TIFF header. */
+static uint32_t editorExifDirectory(const unsigned char *data, size_t length, uint32_t offset,
+                                    int little, int capture, imageFileDetails *details) {
+    if (offset < 8 || offset > length || length - offset < 2) return 0;
+    unsigned entries = editorExifShort(data + offset, little);
+    if (entries > (length - offset - 2) / 12) return 0;
+    uint32_t captureOffset = 0;
+    const unsigned char *entry = data + offset + 2;
+    for (unsigned i = 0; i < entries; i++, entry += 12) {
+        unsigned tag = editorExifShort(entry, little), type = editorExifShort(entry + 2, little);
+        uint32_t count = editorExifLong(entry + 4, little);
+        static const unsigned units[] = {0, 0, 1, 2, 4, 8}; /* ASCII, SHORT, LONG, RATIONAL */
+        if (type >= sizeof(units) / sizeof(*units) || !units[type] || !count ||
+            count > length / units[type]) continue;
+        size_t bytes = (size_t)count * units[type];
+        size_t location = bytes <= 4 ? (size_t)(entry + 8 - data) : editorExifLong(entry + 8, little);
+        if (location > length || bytes > length - location) continue;
+        const unsigned char *value = data + location;
+        if (!capture) {
+            if (tag == 0x010f && type == 2) editorExifText(details->make, sizeof(details->make), value, bytes);
+            if (tag == 0x0110 && type == 2) editorExifText(details->model, sizeof(details->model), value, bytes);
+            if (tag == 0x0112 && type == 3 && count == 1) {
+                unsigned orientation = editorExifShort(value, little);
+                if (orientation <= 8) details->orientation = orientation;
+            }
+            if (tag == 0x8769 && type == 4 && count == 1) captureOffset = editorExifLong(value, little);
+        } else if (tag == 0x9003 && type == 2) {
+            editorExifText(details->captured, sizeof(details->captured), value, bytes);
+            if (details->captured[4] == ':' && details->captured[7] == ':')
+                details->captured[4] = details->captured[7] = '-';
+        } else if (tag == 0x8827 && type == 3 && count == 1) {
+            details->iso = editorExifShort(value, little);
+        } else if (type == 5 && count == 1 && (tag == 0x829a || tag == 0x829d || tag == 0x920a)) {
+            uint32_t denominator = editorExifLong(value + 4, little);
+            if (!denominator) continue;
+            uint32_t numerator = editorExifLong(value, little);
+            if (tag == 0x829a) {
+                details->shutterNumerator = numerator;
+                details->shutterDenominator = denominator;
+            } else if (tag == 0x829d) details->aperture = (double)numerator / denominator;
+            else details->focalLength = (double)numerator / denominator;
+        }
+    }
+    return captureOffset;
+}
+
+static void editorReadExif(const unsigned char *data, size_t length, imageFileDetails *details) {
+    if (length < 8) return;
+    int little = !memcmp(data, "II", 2);
+    if ((!little && memcmp(data, "MM", 2)) || editorExifShort(data + 2, little) != 42) return;
+    uint32_t first = editorExifLong(data + 4, little);
+    uint32_t capture = editorExifDirectory(data, length, first, little, 0, details);
+    if (capture && capture != first) editorExifDirectory(data, length, capture, little, 1, details);
+}
+
+static void editorReadPngDetails(FILE *stream, off_t size, imageFileDetails *details) {
+    /* Start after IHDR and skip compressed chunks by seeking over their data. */
+    off_t offset = 33;
+    for (int chunks = 0; chunks < 256 && offset <= size - 12; chunks++) {
+        unsigned char header[8];
+        if (fseeko(stream, offset, SEEK_SET) || fread(header, 1, sizeof(header), stream) != sizeof(header)) break;
+        uint32_t length = editorImageBigEndian(header);
+        const unsigned char *type = header + 4;
+        if ((uintmax_t)length > (uintmax_t)(size - offset - 12) || !memcmp(type, "IEND", 4)) break;
+        if (!memcmp(type, "pHYs", 4) && length == 9) {
+            unsigned char physical[9];
+            if (fread(physical, 1, sizeof(physical), stream) == sizeof(physical) && physical[8] == 1) {
+                details->dpiX = (unsigned)(((uint64_t)editorImageBigEndian(physical) * 254 + 5000) / 10000);
+                details->dpiY = (unsigned)(((uint64_t)editorImageBigEndian(physical + 4) * 254 + 5000) / 10000);
+            }
+        } else if (!memcmp(type, "tRNS", 4) && length && !details->transparency) {
+            details->transparency = "Transparent colors";
+        } else if (!memcmp(type, "eXIf", 4) && length >= 8 && length <= UINT16_MAX) {
+            unsigned char *data = malloc(length);
+            if (data && fread(data, 1, length, stream) == length) editorReadExif(data, length, details);
+            free(data);
+        }
+        offset += (off_t)length + 12;
+    }
+}
+
 #ifdef SKYVIM_IMAGE_JPEG
 typedef struct jpegPreview {
     struct jpeg_decompress_struct decoder;
@@ -11376,7 +13042,36 @@ static void editorJpegError(j_common_ptr decoder) {
 }
 static void editorJpegMessage(j_common_ptr decoder) { (void)decoder; }
 
-static int editorReadJpeg(FILE *stream, unsigned *width, unsigned *height, unsigned char **rgb) {
+static const char *editorJpegColorModel(J_COLOR_SPACE color) {
+    switch (color) {
+        case JCS_GRAYSCALE: return "Grayscale";
+        case JCS_RGB: return "RGB";
+        case JCS_YCbCr: return "YCbCr";
+        case JCS_CMYK: return "CMYK";
+        case JCS_YCCK: return "YCCK";
+        default: return NULL;
+    }
+}
+
+static void editorReadJpegDetails(const struct jpeg_decompress_struct *decoder, imageFileDetails *details) {
+    details->scan = decoder->progressive_mode ? "Progressive" : "Sequential";
+    if (decoder->saw_JFIF_marker && decoder->density_unit == 1) {
+        details->dpiX = decoder->X_density;
+        details->dpiY = decoder->Y_density;
+    } else if (decoder->saw_JFIF_marker && decoder->density_unit == 2) {
+        details->dpiX = (decoder->X_density * 254u + 50) / 100;
+        details->dpiY = (decoder->Y_density * 254u + 50) / 100;
+    }
+    for (jpeg_saved_marker_ptr marker = decoder->marker_list; marker; marker = marker->next) {
+        if (marker->data_length >= 14 && !memcmp(marker->data, "Exif\0\0", 6)) {
+            editorReadExif(marker->data + 6, marker->data_length - 6, details);
+            break;
+        }
+    }
+}
+
+static int editorReadJpeg(FILE *stream, unsigned *width, unsigned *height,
+                         unsigned char **rgb, imageMetadata *metadata, imageFileDetails *details) {
     jpegPreview *job = calloc(1, sizeof(*job));
     if (!job) return 0;
     job->decoder.err = jpeg_std_error(&job->errors);
@@ -11387,8 +13082,14 @@ static int editorReadJpeg(FILE *stream, unsigned *width, unsigned *height, unsig
     if (setjmp(job->onError) == 0) {
         jpeg_create_decompress(&job->decoder);
         jpeg_stdio_src(&job->decoder, stream);
+        if (details) jpeg_save_markers(&job->decoder, JPEG_APP0 + 1, UINT16_MAX);
         if (jpeg_read_header(&job->decoder, TRUE) == JPEG_HEADER_OK &&
             (uint64_t)job->decoder.image_width * job->decoder.image_height <= MD_IMAGE_PIXELS) {
+            if (metadata) {
+                *metadata = (imageMetadata){job->decoder.image_width, job->decoder.image_height,
+                    (unsigned)job->decoder.data_precision, editorJpegColorModel(job->decoder.jpeg_color_space)};
+            }
+            if (details) editorReadJpegDetails(&job->decoder, details);
             job->decoder.out_color_space = JCS_RGB;
             for (unsigned scale = 1; scale <= 8; scale *= 2) {
                 job->decoder.scale_denom = scale;
@@ -11422,22 +13123,32 @@ static int editorReadJpeg(FILE *stream, unsigned *width, unsigned *height, unsig
 }
 #endif
 
-static unsigned editorImageBigEndian(const unsigned char *bytes) {
-    return (unsigned)bytes[0] << 24 | (unsigned)bytes[1] << 16 | (unsigned)bytes[2] << 8 | bytes[3];
-}
-
-static int editorImageDimensions(FILE *stream, unsigned *width, unsigned *height) {
-    unsigned char header[24];
+static int editorReadImageHeader(FILE *stream, markdownImage *image, imageFileDetails *details) {
+    unsigned char header[29];
     size_t n = fread(header, 1, sizeof(header), stream);
     static const unsigned char png[] = {137, 'P', 'N', 'G', 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
     if (n == sizeof(header) && !memcmp(header, png, sizeof(png))) {
-        *width = editorImageBigEndian(header + 16);
-        *height = editorImageBigEndian(header + 20);
-        return *width && *height && (uint64_t)*width * *height <= MD_IMAGE_PIXELS ? 100 : 0;
+        static const char *const models[] = {
+            "Grayscale", NULL, "RGB", "Indexed", "Grayscale + alpha", NULL, "RGBA"
+        };
+        image->width = editorImageBigEndian(header + 16);
+        image->height = editorImageBigEndian(header + 20);
+        if (!image->width || !image->height || (uint64_t)image->width * image->height > MD_IMAGE_PIXELS)
+            return 0;
+        unsigned type = header[25];
+        image->metadata = (imageMetadata){image->width, image->height, header[24],
+            type < sizeof(models) / sizeof(models[0]) ? models[type] : NULL};
+        if (details) {
+            if (header[28] <= 1) details->scan = header[28] ? "Adam7" : "Non-interlaced";
+            if (type == 4 || type == 6) details->transparency = "Alpha channel";
+            editorReadPngDetails(stream, image->file.st_size, details);
+        }
+        return 100;
     }
 #ifdef SKYVIM_IMAGE_JPEG
     if (n >= 2 && header[0] == 0xff && header[1] == 0xd8 &&
-        fseek(stream, 0, SEEK_SET) == 0 && editorReadJpeg(stream, width, height, NULL))
+        fseek(stream, 0, SEEK_SET) == 0 &&
+        editorReadJpeg(stream, &image->width, &image->height, NULL, &image->metadata, details))
         return 24;
 #endif
     return 0;
@@ -11463,7 +13174,7 @@ static unsigned char *editorImagePayload(const markdownImage *image, size_t *len
 #ifdef SKYVIM_IMAGE_JPEG
         else {
             unsigned width, height;
-            if (editorReadJpeg(stream, &width, &height, &data)) {
+            if (editorReadJpeg(stream, &width, &height, &data, NULL, NULL)) {
                 *length = (size_t)width * height * 3;
                 if (width != image->width || height != image->height) { free(data); data = NULL; }
             }
@@ -11493,17 +13204,17 @@ static int editorImageDestination(const erow *row, const markdownRowPaint *paint
     return mdNavLabel(text, first, last, label, sizeof(label)) && mdNavReference(label, dest);
 }
 
-static markdownImage *editorLoadImagePath(const char *path) {
+static markdownImage *editorLoadImagePath(const char *path, imageFileDetails *details) {
     struct stat file;
     FILE *stream = editorOpenImage(path, &file);
     markdownImage *image = NULL;
     if (stream) {
-        unsigned width, height;
-        int format = editorImageDimensions(stream, &width, &height);
-        if (format) {
+        markdownImage header = {.file=file};
+        header.format = editorReadImageHeader(stream, &header, details);
+        if (header.format) {
             size_t n = strlen(path) + 1;
             image = xmalloc(sizeof(*image) + n);
-            *image = (markdownImage){.file=file, .width=width, .height=height, .format=format};
+            *image = header;
             memcpy(image->path, path, n);
         }
         fclose(stream);
@@ -11515,7 +13226,8 @@ static void editorLoadFilePreview(void) {
     if (!kittyGraphics || !E.canonicalPath || !E.snapshotValid || E.fileImageChecked ||
         E.fileImageHidden || E.dirty || E.hexEditing) return;
     E.fileImageChecked = 1;
-    markdownImage *image = editorLoadImagePath(E.canonicalPath);
+    E.fileImageDetails = (imageFileDetails){0};
+    markdownImage *image = editorLoadImagePath(E.canonicalPath, &E.fileImageDetails);
     if (image && !editorSameFile(&image->file, &E.fileSnapshot)) { free(image); return; }
     E.fileImage = image;
 }
@@ -11532,7 +13244,7 @@ static markdownImage *editorMarkdownImageAt(int y) {
         if (editorImageDestination(row, paint, dest) && mdNavExternal(dest) == 0 &&
             !strchr(dest, '?') && !strchr(dest, '#') && mdNavDecode(dest, decoded, sizeof(decoded))) {
             char *path = mdNavPath(decoded);
-            if (path) { paint->image = editorLoadImagePath(path); free(path); }
+            if (path) { paint->image = editorLoadImagePath(path, NULL); free(path); }
         }
     }
     return paint->image && !paint->image->failed ? paint->image : NULL;
@@ -11989,38 +13701,61 @@ static int editorIsTextKey(int ch) {
     return ch == '\t' || (ch >= 32 && ch <= 0x10ffff && !(ch >= 0x7f && ch <= 0x9f));
 }
 
+static void editorTextSearchMatch(int y,int x) {
+    erow *row=&E.row[y];
+    E.matchY=E.cy=y;
+    E.matchX=x;
+    editorMarkdownFoldReveal(y);
+    E.cx=editorRowRxToCx(row,editorRowCxToRx(row,x));
+    E.mdWrapManualY=E.mousePanX=0;
+    E.searchChanged=E.searchCenterPending=1;
+}
+
 static int editorSearchJump(int y, int x, int direction, int inclusive) {
     int bestY = -1, bestX = -1;
     if (E.searchLen > 0 && E.numrows > 0) {
+        int overlap=editorSearchOverlaps();
         int first = direction > 0 ? (y < E.numrows ? y : 0) : (y < E.numrows ? y : E.numrows - 1);
         for (int step = 0; step <= E.numrows; step++) {
             int64_t index = (int64_t)first + (direction > 0 ? step : -step);
             int i = (int)((index % E.numrows + E.numrows) % E.numrows);
             erow *row = &E.row[i];
             int hit = -1;
-            for (int j = editorFindInRow(row, 0); j >= 0; j = editorFindInRow(row, j + E.searchLen)) {
-                if (step == 0 && i == y && (direction > 0 ? (j < x || (!inclusive && j == x)) : (j > x || (!inclusive && j == x)))) {
-                    if (direction < 0) break;
-                    continue;
+            int restricted=step==0&&i==y;
+            if(direction<0&&!overlap){
+                int last=row->size-E.searchLen;
+                if(restricted&&last>x-!inclusive)last=x-!inclusive;
+                hit=editorFindInRowBackward(row,0,last);
+            }else{
+                int start=restricted&&direction>0&&!overlap&&x>=0?x+!inclusive:0;
+                for(int j=editorFindInRow(row,start);j>=0;j=editorFindInRow(row,j+E.searchLen)){
+                    if(restricted&&(direction>0?(j<x||(!inclusive&&j==x)):(j>x||(!inclusive&&j==x)))){
+                        if(direction<0)break;
+                        continue;
+                    }
+                    hit=j;
+                    if(direction>0)break;
                 }
-                hit = j;
-                if (direction > 0) break;
             }
             if (hit >= 0) { bestY = i; bestX = hit; break; }
         }
     }
-    E.matchY = bestY; E.matchX = bestX;
-    E.searchChanged = 1;
-    if (bestY < 0) return 0;
-    E.cy = bestY;
-    editorMarkdownFoldReveal(E.cy);
-    E.cx = editorRowRxToCx(&E.row[bestY], editorRowCxToRx(&E.row[bestY], bestX));
+    if (bestY < 0) {
+        E.matchY=E.matchX=-1;
+        E.searchChanged=1;
+        return 0;
+    }
+    editorTextSearchMatch(bestY,bestX);
     return 1;
 }
 
 static void editorRestoreSearchPosition(void) {
     E.cy = E.searchStartY; E.cx = E.searchStartX;
     E.rowoff = E.searchStartRowoff; E.coloff = E.searchStartColoff;
+    E.mdWrapRow=E.rowoff; E.mdWrapTop=E.searchStartWrapTop;
+    E.mdWrapWidth=E.searchStartWrapWidth; E.mdWrapRendered=E.searchStartWrapRendered;
+    E.mdWrapRevision=E.searchStartWrapRevision; E.mdWrapImage=E.searchStartWrapImage;
+    E.searchCenterPending=0;
 }
 
 /* Cooperative text search: preserve the original nonoverlapping match and
@@ -12030,41 +13765,54 @@ static int editorTextSearchStart(int y,int x,int direction,int inclusive){
     editorTextSearchCancel();
     if(!E.searchLen||!E.numrows|| (E.textBytes<=256u*1024u&&E.numrows<=4096))return editorSearchJump(y,x,direction,inclusive);
     E.textSearchJob.active=1;E.textSearchJob.y=y;E.textSearchJob.x=x;
-    E.textSearchJob.first=y<E.numrows?y:(direction>0?0:E.numrows-1);
+    E.textSearchJob.row=y<E.numrows?y:(direction>0?0:E.numrows-1);
     E.textSearchJob.direction=direction;E.textSearchJob.inclusive=inclusive;
-    E.textSearchJob.step=0;E.textSearchJob.offset=0;E.textSearchJob.hit=-1;E.textSearchJob.revision=E.mdRevision;
+    E.textSearchJob.overlap=editorSearchOverlaps();
+    E.textSearchJob.step=0;E.textSearchJob.offset=-1;E.textSearchJob.hit=-1;E.textSearchJob.revision=E.mdRevision;
     E.matchY=E.matchX=-1;E.searchChanged=1;editorSetStatusMessage(" Searching text (Esc cancels)");return 1;
 }
 static int editorTextSearchPump(void){
     if(!E.textSearchJob.active)return 0;
     if(E.hexView||E.textSearchJob.revision!=E.mdRevision||!E.searchLen||!E.numrows){editorTextSearchCancel();return 0;}
-    int64_t deadline=editorNowMs()+6;
+    int64_t deadline=editorNowMs()+SEARCH_SLICE_MS;
+    int direction=E.textSearchJob.direction;
+    int reverse=direction<0&&!E.textSearchJob.overlap;
+    int x=E.textSearchJob.x, inclusive=E.textSearchJob.inclusive;
     do{
-        int64_t step=E.textSearchJob.step;
-        int direction=E.textSearchJob.direction;
-        int64_t idx=(int64_t)E.textSearchJob.first+(direction>0?step:-step);
-        int y=(int)((idx%E.numrows+E.numrows)%E.numrows);
+        int y=E.textSearchJob.row;
         erow *row=&E.row[y];int last=row->size-E.searchLen;
         int offset=E.textSearchJob.offset;
-        int limit=last;if(offset<=last&&last-offset>=16384)limit=offset+16383;
-        int restricted=step==0&&y==E.textSearchJob.y;
-        while(offset<=limit){
-            const char *p=memchr(row->chars+offset,(unsigned char)E.search[0],(size_t)(limit-offset+1));
-            if(!p){offset=limit+1;break;}
-            int j=(int)(p-row->chars);
-            if(memcmp(p,E.search,(size_t)E.searchLen)){offset=j+1;continue;}
-            offset=j+E.searchLen;
-            if(restricted&&(direction>0?(j<E.textSearchJob.x||(!E.textSearchJob.inclusive&&j==E.textSearchJob.x)):(j>E.textSearchJob.x||(!E.textSearchJob.inclusive&&j==E.textSearchJob.x)))){
-                if(direction<0){offset=last+1;break;}continue;
+        int restricted=E.textSearchJob.step==0&&y==E.textSearchJob.y;
+        if(reverse){
+            if(offset<0){offset=last;if(restricted&&offset>x-!inclusive)offset=x-!inclusive;}
+            int first=offset>=16384?offset-16383:0;
+            E.textSearchJob.hit=editorFindInRowBackward(row,first,offset);
+            offset=E.textSearchJob.hit>=0?-1:first-1;
+        }else{
+            if(offset<0)offset=restricted&&direction>0&&!E.textSearchJob.overlap&&x>=0?x+!inclusive:0;
+            int limit=last;if(offset<=last&&last-offset>=16384)limit=offset+16383;
+            while(offset<=limit){
+                const char *p=memchr(row->chars+offset,(unsigned char)E.search[0],(size_t)(limit-offset+1));
+                if(!p){offset=limit+1;break;}
+                int j=(int)(p-row->chars);
+                if(memcmp(p,E.search,(size_t)E.searchLen)){offset=j+1;continue;}
+                offset=j+E.searchLen;
+                if(restricted&&(direction>0?(j<x||(!inclusive&&j==x)):(j>x||(!inclusive&&j==x)))){
+                    if(direction<0){offset=last+1;break;}continue;
+                }
+                E.textSearchJob.hit=j;if(direction>0){offset=last+1;break;}
             }
-            E.textSearchJob.hit=j;if(direction>0){offset=last+1;break;}
         }
         E.textSearchJob.offset=offset;
-        if(offset>last){
-            if(E.textSearchJob.hit>=0){int hit=E.textSearchJob.hit;editorTextSearchCancel();E.matchY=E.cy=y;E.matchX=hit;
-                editorMarkdownFoldReveal(y);E.cx=editorRowRxToCx(row,editorRowCxToRx(row,hit));E.searchChanged=1;editorSetStatusMessage(" Pattern found");return 1;}
-            E.textSearchJob.offset=0;E.textSearchJob.hit=-1;
+        if(reverse?offset<0:offset>last){
+            if(E.textSearchJob.hit>=0){
+                editorTextSearchMatch(y,E.textSearchJob.hit);
+                editorTextSearchCancel();editorSetStatusMessage(" Pattern found");return 1;
+            }
+            E.textSearchJob.offset=-1;E.textSearchJob.hit=-1;
             if(++E.textSearchJob.step>E.numrows){editorTextSearchCancel();editorSetStatusMessage(" Pattern not found");return 1;}
+            y+=direction;
+            E.textSearchJob.row=y<0?E.numrows-1:y>=E.numrows?0:y;
         }
     }while(editorNowMs()<deadline&&!stopSignal);
     return 0;
@@ -12080,7 +13828,12 @@ static void editorBeginSearch(void) {
     E.previousSearchLen = E.searchLen;
     E.previousMatchY = E.matchY; E.previousMatchX = E.matchX;
     E.searchStartY = E.cy; E.searchStartX = E.cx;
+    if(editorVisualLayoutActive())(void)editorWrapTopLine();
     E.searchStartRowoff = E.rowoff; E.searchStartColoff = E.coloff;
+    E.searchStartWrapTop=E.mdWrapTop; E.searchStartWrapWidth=E.mdWrapWidth;
+    E.searchStartWrapRendered=E.mdWrapRendered; E.searchStartWrapRevision=E.mdWrapRevision;
+    E.searchStartWrapImage=E.mdWrapImage;
+    E.searchCenterPending=0;
     E.searchLen = 0; E.search[0] = '\0';
     E.matchY = E.matchX = -1;
     E.searchChanged = 1;
@@ -12110,6 +13863,7 @@ static void editorProcessSearchKey(int ch) {
             break;
         case '\r': case '\n':
             E.mode = MODE_NORMAL;
+            if(E.matchY==E.cy&&editorVisualLayoutActive())E.searchCenterPending=1;
             if (E.searchLen && E.matchY < 0 && !E.textSearchJob.active) editorSetStatusMessage(" Pattern not found");
             break;
         case BACKSPACE:
@@ -12216,13 +13970,22 @@ static int editorHexSearchJump(size_t start, int forward, int inclusive) {
 }
 
 static void editorHexSearchCancel(void){E.hexSearchJob.active=0;}
+static void editorHexCenterSearchResult(void) {
+    size_t cols=(size_t)editorHexColumns();
+    size_t height=editorHexHeight()>0?(size_t)editorHexHeight():1;
+    E.hexTop=editorViewportTop(E.hexPos/cols,E.hexLen/cols,height,height/2);
+}
+
 static void editorHexSearchAddRange(size_t lo,size_t hi){
     if(lo>hi)return;int n=E.hexSearchJob.count++;E.hexSearchJob.lo[n]=lo;E.hexSearchJob.hi[n]=hi;
 }
 static int editorHexSearchStartJob(size_t start,int forward,int inclusive){
     editorHexSearchCancel();
     if(!E.hexPatternLen||E.hexPatternLen>E.hexLen)return 0;
-    if(E.hexLen<=65536)return editorHexSearchJump(start,forward,inclusive);
+    if(E.hexLen<=65536){
+        if(!editorHexSearchJump(start,forward,inclusive))return 0;
+        editorHexCenterSearchResult();E.hexChanged=1;return 1;
+    }
     size_t last=E.hexLen-E.hexPatternLen;E.hexSearchJob.count=E.hexSearchJob.range=0;E.hexSearchJob.forward=forward;
     if(forward){
         if(start<=last&&(inclusive||start<last))editorHexSearchAddRange(start+!inclusive,last);
@@ -12248,7 +14011,7 @@ static int editorHexSearchStartJob(size_t start,int forward,int inclusive){
 static int editorHexSearchPump(void){
     if(!E.hexSearchJob.active)return 0;
     if(editorHexStorageValidate()<0){editorHexSearchCancel();return 1;}
-    int64_t deadline=editorNowMs()+6;
+    int64_t deadline=editorNowMs()+SEARCH_SLICE_MS;
     unsigned char data[65536];
     do{
         int i=E.hexSearchJob.range,forward=E.hexSearchJob.forward;
@@ -12261,7 +14024,7 @@ static int editorHexSearchPump(void){
             unsigned char c=data[forward?j:n-1-j];
             while(k&&c!=E.hexSearchJob.pattern[k])k=E.hexSearchJob.failure[k-1];
             if(c==E.hexSearchJob.pattern[k])k++;
-            if(k==m){E.hexPos=forward?start+j+1-m:start+n-1-j;editorHexSearchCancel();E.hexChanged=1;
+            if(k==m){E.hexPos=forward?start+j+1-m:start+n-1-j;editorHexCenterSearchResult();editorHexSearchCancel();E.hexChanged=1;
                 editorSetStatusMessage(" Pattern found at 0x%zx",E.hexPos);return 1;}
         }
         E.hexSearchJob.scanned+=n;E.hexSearchJob.matched=k;
@@ -12378,8 +14141,10 @@ static void editorActivateBuffer(size_t index) {
         editorHexSearchCancel();editorTextSearchCancel();editorUndoCommit();
         editorKeyReset(activeBuffer);
         E.mdOutlineFocus=0;
+        editorFileImageInfoBlur();
         activeIndex = index; activeBuffer = buffers[index];
         E.mdOutlineFocus=0;
+        editorFileImageInfoBlur();
         E.mousePanX = 0;E.mdWrapManualY=0;
         syntaxReclaimInactivePaint();
         screenChanged = 1;
@@ -12568,6 +14333,8 @@ static void bufferDeleteRange(int startY,int startX,int endY,int endX,int eol){
     erow *head=&E.row[startY],*tail=&E.row[endY];
     size_t suffix=(size_t)(tail->size-endX);
     if (E.parser) {
+        if (startY == endY) editorCodeColorsEdit(head, startX, endX - startX, 0);
+        else editorCodeColorsEdit(head, startX, head->size - startX, (int)suffix);
         uint64_t removed = (uint64_t)endX;
         for (int y = startY; y < endY; y++) removed += (uint64_t)E.row[y].size + 1;
         removed -= (uint64_t)startX;
@@ -12594,7 +14361,7 @@ static void bufferDeleteRange(int startY,int startX,int endY,int endX,int eol){
         if(tail->eol!=eol)editorUndoRecord(UNDO_EOL,(size_t)startY+1,NULL,0,tail->eol);
         editorUndoRecord(UNDO_SPLIT_MERGE,(size_t)startY,NULL,(size_t)startX,head->eol);
     }
-    documentInvalidate(activeBuffer,startY,endY>startY);
+    documentInvalidate(activeBuffer,startY,endY>startY,endY>startY?0:startX);
     editorReserveChars(head, (size_t)startX + suffix + 1);
     memmove(head->chars + startX, tail->chars + endX, suffix);
     head->size = startX + (int)suffix;
@@ -12813,6 +14580,10 @@ static editorCommand editorCommandForKeyInMode(int ch,int mode,int hexView,int h
 }
 
 static editorCommand editorCommandForKey(int ch) {
+    if (E.mode == MODE_NORMAL && editorFilePreviewActive()) {
+        editorCommand command = editorFileImageKey(ch);
+        if (command != CMD_NONE) return command;
+    }
     return editorCommandForKeyInMode(ch,E.mode,E.hexView,E.hexEditing,E.hexSearchLen);
 }
 
@@ -12896,7 +14667,7 @@ static void editorUndo(void) {
     if (!t) { editorSetStatusMessage(" Nothing to undo"); return; }
     E.undoHistory = t->next; E.undoCount--; E.undoBytes -= t->cost;
     undoRecording = NULL;
-    if (!E.hexView) editorSyntaxResetTree();
+    if (!E.hexView && E.syntaxLanguage == SYNTAX_MARKDOWN) editorSyntaxResetTree();
     for (undoChange *c = t->changes; c; c = c->next) {
         switch (c->kind) {
         case UNDO_ROW_RESTORE:
@@ -12949,38 +14720,11 @@ static void editorOutlineFocus(void){
     E.mdOutlineFocus=1;E.mdOutlineManual=0;
     editorSetStatusMessage(" Outline: hjkl / arrows, Enter jump, Tab fold, Ctrl+g focus");
 }
-/* The same viewport placement works for mouse and keyboard outline jumps.
-   Put the heading first unless the remaining visible document is shorter than
-   the viewport. Count visual segments, not source rows, when wrap is enabled. */
-static void editorPlaceHeadingAtTop(int row){
-    int height=G.screenrows>0?G.screenrows:1;
-    E.rowoff=row;E.mdWrapTop=0;E.mdWrapRow=-1;
-    if(editorVisualLayoutActive()){
-        mdScreenLine top=editorWrapSegment(row,0), scan=top;
-        int count=1,last=editorLastRow();
-        while(count<height){
-            mdScreenLine next=editorWrapNextLine(scan);
-            if(next.y>last||editorSameScreenLine(next,scan))break;
-            scan=next;count++;
-        }
-        while(count<height){
-            mdScreenLine prev=editorWrapPreviousLine(top);
-            if(editorSameScreenLine(prev,top))break;
-            top=prev;count++;
-        }
-        editorWrapTopSet(top);
-    }else{
-        int last=editorFoldFileToView(editorLastRow());
-        int maxoff=last>=height-1?last-(height-1):0;
-        int top=editorFoldFileToView(row);
-        E.rowoff=editorFoldViewToFile(top>maxoff?maxoff:top);
-    }
-}
 static void editorOutlineJump(int row){
     editorTextSearchCancel();editorUndoCommit();editorJumpPush(editorJumpPosition());
     editorOutlineBlur();E.cy=row;E.cx=0;E.coloff=0;E.mousePanX=0;
     E.mdWrapManualY=0;E.mdOutlineManual=0;
-    editorMarkdownFoldReveal(E.cy);editorPlaceHeadingAtTop(E.cy);screenChanged=1;
+    editorMarkdownFoldReveal(E.cy);editorPlaceCaret(0);screenChanged=1;
 }
 static void editorOutlineSelect(size_t i){
     markdownHeadingFold *h=editorOutlineHeading(i);
@@ -13042,15 +14786,27 @@ typedef struct editorFocusWindow {
     int (*focused)(void);
     void (*activate)(void);
 } editorFocusWindow;
-static int editorBodyVisible(void){return G.screenrows>0&&G.screencols>0&&(!E.hexView||editorHexHeight()>0);}
-static int editorBodyFocused(void){return !E.mdOutlineFocus&&!editorTerminalFocused();}
+static int editorBodyVisible(void){return G.screenrows>0&&G.screencols>0&&(!E.hexView||editorFilePreviewActive()||editorHexHeight()>0);}
+static int editorBodyFocused(void){return !E.mdOutlineFocus&&!E.fileImageInfoFocus&&!editorTerminalFocused();}
 static int editorOutlineVisible(void){return editorBodyVisible()&&editorOutlineWidth()>0;}
 static int editorOutlineFocused(void){return E.mdOutlineFocus;}
-static void editorBodyFocus(void){editorTerminalBlur();editorOutlineBlur();}
+static void editorFileImageInfoBlur(void) {
+    if (!E.fileImageInfoFocus) return;
+    E.fileImageInfoFocus = 0;
+    E.fileImageInfoDirty = 1;
+}
+static int editorFileImageInfoVisible(void) { return editorBodyVisible() && editorFileImageInfoWidth() > 0; }
+static int editorFileImageInfoFocused(void) { return E.fileImageInfoFocus; }
+static void editorFileImageInfoFocus(void) {
+    editorTerminalBlur();
+    E.fileImageInfoFocus = E.fileImageInfoDirty = 1;
+}
+static void editorBodyFocus(void){editorTerminalBlur();editorOutlineBlur();editorFileImageInfoBlur();}
 static void editorCycleWindowFocus(void){
     static const editorFocusWindow windows[]={
         {editorBodyVisible,editorBodyFocused,editorBodyFocus},
         {editorOutlineVisible,editorOutlineFocused,editorOutlineFocus},
+        {editorFileImageInfoVisible,editorFileImageInfoFocused,editorFileImageInfoFocus},
         {editorTerminalAvailable,editorTerminalFocused,editorTerminalFocus}
     };
     const size_t count=sizeof(windows)/sizeof(windows[0]);
@@ -13153,6 +14909,116 @@ static void editorHelpPage(int forward) {
     E.keys.page=page;
 }
 
+static void editorScrollFileImageInfo(int lines) {
+    int y = terminalClamp(E.fileImageInfoTop + lines, 0, E.fileImageInfoMaxTop);
+    if (y == E.fileImageInfoTop) return;
+    E.fileImageInfoTop = y;
+    E.fileImageInfoDirty = 1;
+}
+
+static void editorPanFileImage(editorCommand command) {
+    fileImageLayout view = editorFileImageLayout(G.screenrows - editorWhichKeyRows());
+    int dx = view.columns / 8 + 1, dy = view.rows / 8 + 1;
+    switch (command) {
+        case CMD_LEFT: E.fileImagePanX -= dx; break;
+        case CMD_RIGHT: E.fileImagePanX += dx; break;
+        case CMD_UP: E.fileImagePanY -= dy; break;
+        case CMD_DOWN: E.fileImagePanY += dy; break;
+        case CMD_PAGE_UP: E.fileImagePanY -= view.rows; break;
+        case CMD_PAGE_DOWN: E.fileImagePanY += view.rows; break;
+        default: return;
+    }
+    E.fileImagePanX = editorClampImagePan(E.fileImagePanX, view.fullColumns - view.columns);
+    E.fileImagePanY = editorClampImagePan(E.fileImagePanY, view.fullRows - view.rows);
+}
+
+static void editorZoomFileImage(int direction) {
+    int previous = editorFileImageZoom();
+    int index = FILE_IMAGE_FIT + E.fileImageZoom + direction;
+    if (index < 0 || index >= (int)(sizeof(fileImageZoomLevels) / sizeof(*fileImageZoomLevels))) return;
+    E.fileImageZoom += direction;
+    int zoom = editorFileImageZoom();
+    E.fileImagePanX = E.fileImagePanX * zoom / previous;
+    E.fileImagePanY = E.fileImagePanY * zoom / previous;
+}
+
+static void editorToggleHtmlPreview(void) {
+    if (E.syntaxLanguage!=SYNTAX_HTML || E.hexView) {
+        editorSetStatusMessage(" HTML buffer required");
+        return;
+    }
+    if (E.syntaxBytes>HTML_PREVIEW_BYTES) {
+        editorSetStatusMessage(" HTML preview supports up to %u KiB",(unsigned)(HTML_PREVIEW_BYTES/1024));
+        return;
+    }
+    editorFreeHtmlPreview();
+    E.htmlSourceView=!E.htmlSourceView;
+    E.htmlPositioned=0;
+    E.htmlRenderAt=0;
+    E.htmlPreviewTop=0;
+    E.mode=MODE_NORMAL;
+    editorKeyReset(activeBuffer);
+    editorTextSearchCancel();
+    screenChanged=1;
+}
+
+static void editorMoveHtmlCursor(int horizontal, int vertical) {
+    const htmlPreview *page=E.htmlPreview;
+    if (!page || !page->cellCount) {
+        editorMoveCursor(horizontal>0?ARROW_RIGHT:horizontal<0?ARROW_LEFT:vertical>0?ARROW_DOWN:ARROW_UP);
+        return;
+    }
+    TSPoint source={(uint32_t)E.cy,(uint32_t)E.cx};
+    size_t cell=editorHtmlCaretCell(page,source);
+    if (horizontal) {
+        while (horizontal>0 ? cell+1<page->cellCount : cell>0) {
+            cell=horizontal>0?cell+1:cell-1;
+            TSPoint next=page->cells[cell].source;
+            if (next.row!=source.row || next.column!=source.column) break;
+        }
+        editorHtmlSelectCell(page,cell);
+        return;
+    }
+    int first=editorHtmlCellRow(page,cell), last=(int)page->count-1;
+    if (first>last) return;
+    int column=page->lines[first].leading+page->cells[cell].column;
+    int target=terminalClamp(first+vertical,0,last);
+    int step=vertical>0?1:-1;
+    htmlEditView view=editorHtmlEditView(page,-1);
+    if (target==first) return;
+    for (int row=target;row>=0 && row<=last;row+=step)
+        if (editorHtmlSelectLine(page,editorHtmlViewLine(page,view,row),column)) return;
+    for (int row=target-step;row!=first;row-=step)
+        if (editorHtmlSelectLine(page,editorHtmlViewLine(page,view,row),column)) return;
+}
+
+static void editorHtmlClick(void) {
+    const htmlPreview *page=E.htmlPreview;
+    htmlEditView view=editorHtmlEditView(page,editorHtmlRevealedRow());
+    int y=E.htmlPreviewTop+G.mousey-2;
+    if (y==view.raw && E.cy<E.numrows) {
+        erow *row=&E.row[E.cy];
+        E.cx=editorRowRxToCx(row,E.coloff+G.mousex-1);
+    } else editorHtmlSelectLine(page,editorHtmlViewLine(page,view,y),G.mousex-1);
+}
+
+static void editorToggleRendering(void) {
+    if (E.hexView) {
+        if (kittyGraphics && E.fileImage && !E.fileImage->failed && !E.dirty && !E.hexEditing) {
+            E.fileImageHidden=!E.fileImageHidden;
+            editorFileImageInfoBlur();
+            screenChanged=1;
+        } else E.hexUtf8Preview=!E.hexUtf8Preview;
+    } else if (E.syntaxLanguage==SYNTAX_HTML) editorToggleHtmlPreview();
+    else if (E.syntaxLanguage==SYNTAX_MARKDOWN) {
+        editorMarkdownFoldInvalidate();
+        E.mdSourceView=!E.mdSourceView;
+        E.coloff=0;
+        screenChanged=1;
+        editorSetStatusMessage(E.mdSourceView ? " Markdown: SOURCE" : " Markdown: RENDER");
+    }
+}
+
 static void editorRunCommand(editorCommand command,const char *args) {
     if (args && command!=CMD_EDIT && command!=CMD_TERMINAL) {
         editorSetStatusMessage(" :%s takes no arguments",commandHelp[command].key);
@@ -13171,10 +15037,38 @@ static void editorRunCommand(editorCommand command,const char *args) {
     if (E.mode!=MODE_COMMAND && E.mode!=MODE_SEARCH && E.mdOutlineFocus &&
         editorOutlineCommand(command)) return;
 
+    if (editorHtmlRendered() && E.mode==MODE_NORMAL) {
+        int page=G.screenrows>1?G.screenrows-1:1;
+        switch (command) {
+            case CMD_UP: case CMD_DOWN: case CMD_PAGE_UP: case CMD_PAGE_DOWN:
+                editorMoveHtmlCursor(0,command==CMD_UP?-1:command==CMD_DOWN?1:command==CMD_PAGE_UP?-page:page);
+                return;
+            case CMD_LEFT: case CMD_RIGHT:
+                editorMoveHtmlCursor(command==CMD_LEFT?-1:1,0);
+                return;
+            default: break;
+        }
+    }
+
     if (editorFilePreviewActive()) {
         switch (command) {
             case CMD_LEFT: case CMD_RIGHT: case CMD_UP: case CMD_DOWN: case CMD_PAGE_UP: case CMD_PAGE_DOWN:
+                if (E.fileImageInfoFocus && editorFileImageInfoVisible()) {
+                    int page = editorOutlineRows() - 1;
+                    if (command == CMD_UP) editorScrollFileImageInfo(-1);
+                    if (command == CMD_DOWN) editorScrollFileImageInfo(1);
+                    if (command == CMD_PAGE_UP) editorScrollFileImageInfo(-page);
+                    if (command == CMD_PAGE_DOWN) editorScrollFileImageInfo(page);
+                } else editorPanFileImage(command);
                 return;
+            case CMD_CANCEL:
+                if (E.mode == MODE_NORMAL && editorFileImageInfoWidth()) {
+                    E.fileImageInfoHidden = 1;
+                    editorFileImageInfoBlur();
+                    screenChanged = 1;
+                    return;
+                }
+                break;
             case CMD_WRITE: case CMD_TEXT: case CMD_DELETE_CHAR: case CMD_ERASE_RIGHT: case CMD_INSERT: case CMD_UNDO:
             case CMD_SEARCH: case CMD_HEX_SEARCH_TEXT: case CMD_SEARCH_NEXT: case CMD_SEARCH_PREV:
                 editorSetStatusMessage(" Image preview: use :hex to work with file bytes");
@@ -13207,6 +15101,14 @@ static void editorRunCommand(editorCommand command,const char *args) {
                 editorLoadFilePreview();
                 if (!editorFilePreviewActive()) editorSetStatusMessage(" Image preview unavailable for this file");
             }
+            break;
+        case CMD_IMAGE_ZOOM_IN: case CMD_IMAGE_ZOOM_OUT: case CMD_IMAGE_INFO:
+            if (!editorFilePreviewActive()) editorSetStatusMessage(" Open an image preview first");
+            else if (command == CMD_IMAGE_INFO) {
+                E.fileImageInfoHidden = !E.fileImageInfoHidden;
+                editorFileImageInfoBlur();
+                screenChanged = 1;
+            } else editorZoomFileImage(command == CMD_IMAGE_ZOOM_IN ? 1 : -1);
             break;
         case CMD_OUTLINE: case CMD_WRAP: case CMD_NOWRAP: case CMD_MD_EXT:
             editorCommandMarkdownView(command); break;
@@ -13266,15 +15168,8 @@ static void editorRunCommand(editorCommand command,const char *args) {
             if (!E.hexSearchLen) editorHexSearchAppend('/');
             break;
         case CMD_SEARCH_NEXT: case CMD_SEARCH_PREV: editorCommandSearchRepeat(command==CMD_SEARCH_NEXT); break;
-        case CMD_SOURCE:
-            if (E.hexView) E.hexUtf8Preview=!E.hexUtf8Preview;
-            else if (E.syntaxLanguage==SYNTAX_MARKDOWN) {
-                editorMarkdownFoldInvalidate();
-                E.mdSourceView=!E.mdSourceView;
-                E.coloff=0; screenChanged=1;
-                editorSetStatusMessage(E.mdSourceView ? " Markdown: SOURCE" : " Markdown: RENDER");
-            }
-            break;
+        case CMD_SOURCE: editorToggleRendering(); break;
+        case CMD_HTML_PREVIEW: editorToggleHtmlPreview(); break;
         case CMD_FOLD:
             if (!editorMarkdownToggleFold()) editorMarkdownTableTab();
             break;
@@ -13357,6 +15252,24 @@ static void editorProcessKeypress(int ch) {
         if(E.mdOutlineFocus&&ch!=' '&&editorOutlineKey(ch))return;
     }
     int outlineRows=editorOutlineRows();
+    if (editorHtmlRendered() && !pasteActive && !editorWhichKeyActive() &&
+        (E.mode==MODE_NORMAL || E.mode==MODE_INSERT) && G.mousey>=2 && G.mousey<=G.screenrows+1) {
+        if (ch==MOUSE_CLICK) { editorHtmlClick(); return; }
+        if (ch==MOUSE_UP || ch==MOUSE_DOWN) {
+            if (E.mode==MODE_NORMAL) editorMoveHtmlCursor(0,ch==MOUSE_UP?-MOUSE_SCROLL_LINES:MOUSE_SCROLL_LINES);
+            else editorMoveCursor(ch==MOUSE_UP?ARROW_UP:ARROW_DOWN);
+            return;
+        }
+    }
+    if (!pasteActive && (ch == MOUSE_CLICK || ch == MOUSE_UP || ch == MOUSE_DOWN)) {
+        if (E.mode == MODE_NORMAL && !editorPrefixPending() && editorFileImageInfoWidth() &&
+            G.mousex > editorBodyWidth() && G.mousey >= 2 && G.mousey <= outlineRows + 1) {
+            if (ch == MOUSE_CLICK) editorFileImageInfoFocus();
+            else editorScrollFileImageInfo(ch == MOUSE_UP ? -MOUSE_SCROLL_LINES : MOUSE_SCROLL_LINES);
+            return;
+        }
+        if (ch == MOUSE_CLICK) editorFileImageInfoBlur();
+    }
     if(!pasteActive&&!editorPrefixPending()&&!editorWhichKeyActive()&&(ch==MOUSE_CLICK||ch==MOUSE_UP||ch==MOUSE_DOWN)&&editorOutlineWidth()&&G.mousex>editorBodyWidth()&&G.mousex<=G.screencols&&G.mousey>=2&&G.mousey<=outlineRows+1&&(E.mode==MODE_NORMAL||E.mode==MODE_INSERT)){
         mouseHeld=0;
         if(screenChanged||markdownDrawnBuffer!=activeBuffer||mdDrawnOutlineWidth!=editorOutlineWidth()||mdDrawnOutlineRevision!=E.mdRevision)return;
@@ -13418,6 +15331,7 @@ static void editorFreeBuffer(void) {
     editorWrapCacheRelease(E.navigationId);
     editorUndoClear();
     if (markdownDrawnBuffer == activeBuffer) markdownDrawnBuffer = NULL;
+    editorFreeHtmlPreview();
     editorFreeSyntax();
     for (int i = 0; i < E.numrows; i++) editorFreeRow(&E.row[i]);
     editorHexStorageFree();
@@ -13468,7 +15382,15 @@ static int editorReloadBuffer(void) {
         return -1;
     }
     E.hexUtf8Preview = target->hexUtf8Preview;
+    E.htmlSourceView = target->htmlSourceView;
+    E.htmlPositioned = target->htmlPositioned;
+    E.htmlPreviewTop = target->htmlPreviewTop;
     E.fileImageHidden = target->fileImageHidden;
+    E.fileImageZoom = target->fileImageZoom;
+    E.fileImagePanX = target->fileImagePanX;
+    E.fileImagePanY = target->fileImagePanY;
+    E.fileImageInfoHidden = target->fileImageInfoHidden;
+    E.fileImageInfoTop = target->fileImageInfoTop;
     E.mdSourceView = target->mdSourceView;
     E.mdViewInitialized=target->mdViewInitialized; E.mdWrap=target->mdWrap; E.mdOutline=target->mdOutline; E.mdExtensionsOff=target->mdExtensionsOff; E.mdWrapRow=-1;
     E.mode = target->mode == MODE_INSERT && !E.hexView ? MODE_INSERT : MODE_NORMAL;
@@ -13704,6 +15626,13 @@ static void editorFreeAllBuffers(void) {
     if (sharedMarkdownInlineParser) ts_parser_delete(sharedMarkdownInlineParser);
     if (sharedMarkdownInlineQuery) ts_query_delete(sharedMarkdownInlineQuery);
     if (sharedMarkdownQuery) ts_query_delete(sharedMarkdownQuery);
+    if (sharedHtmlQuery) ts_query_delete(sharedHtmlQuery);
+    if (sharedCssQuery) ts_query_delete(sharedCssQuery);
+    if (sharedHtmlCssParser) ts_parser_delete(sharedHtmlCssParser);
+    if (sharedHtmlCssCursor) ts_query_cursor_delete(sharedHtmlCssCursor);
+    sharedHtmlQuery = sharedCssQuery = NULL;
+    sharedHtmlCssParser=NULL;
+    sharedHtmlCssCursor=NULL;
     sharedMarkdownInlineCursor = NULL; sharedMarkdownInlineParser = NULL;
     sharedMarkdownQuery = sharedMarkdownInlineQuery = NULL;
     sharedNasmBracketQuery = sharedNasmQuery = NULL;
@@ -13817,7 +15746,9 @@ static int editorWhichKeyTick(int64_t now) {
 }
 static int64_t editorSyntaxWake(void) {
     if (E.hexView || G.screenrows <= 0 || G.screencols <= 0) return 0;
-    return E.syntaxResumeAt ? E.syntaxResumeAt : E.bracketScan.resumeAt;
+    if (E.syntaxResumeAt) return E.syntaxResumeAt;
+    if (editorHtmlRendered() && E.htmlRenderAt) return E.htmlRenderAt;
+    return E.bracketScan.resumeAt;
 }
 static int64_t editorTaskWake(int64_t now,int64_t wake){
     if (E.keys.phase == KEY_PREFIX_WAIT && E.keys.hintAt < wake) wake = E.keys.hintAt;

@@ -12,6 +12,10 @@ PROGRAM := svim
 # Leave an explicit DEPS_DIR untouched, and use .deps for fresh downloads.
 GRAMMAR_FILES := tree-sitter-c/src/parser.c \
                  tree-sitter-nasm/src/parser.c \
+                 tree-sitter-html/src/parser.c \
+                 tree-sitter-html/src/scanner.c \
+                 tree-sitter-css/src/parser.c \
+                 tree-sitter-css/src/scanner.c \
                  tree-sitter-markdown/tree-sitter-markdown/src/parser.c \
                  tree-sitter-markdown/tree-sitter-markdown/src/scanner.c \
                  tree-sitter-markdown/tree-sitter-markdown-inline/src/parser.c \
@@ -19,7 +23,7 @@ GRAMMAR_FILES := tree-sitter-c/src/parser.c \
 grammar_files_in = $(addprefix $(1)/,$(GRAMMAR_FILES))
 complete_grammar_dir = $(if $(filter-out $(wildcard $(call grammar_files_in,$(1))),$(call grammar_files_in,$(1))),,$(1))
 ifeq ($(origin DEPS_DIR),undefined)
-  DEPS_DIR := $(or $(call complete_grammar_dir,.deps),$(call complete_grammar_dir,grammars),.deps)
+  DEPS_DIR := $(or $(call complete_grammar_dir,.deps),$(call complete_grammar_dir,grammars),$(wildcard .deps),$(wildcard grammars),.deps)
 endif
 
 CFLAGS ?= -O2
@@ -35,14 +39,18 @@ ifneq ($(strip $(JPEG_LIBS)),)
   IMAGE_CPPFLAGS := -DSKYVIM_IMAGE_JPEG $(JPEG_CFLAGS)
 endif
 
-# Optional: use four prebuilt grammar libraries instead of compiling sources.
+# Optional: use prebuilt libraries for all six grammars instead of compiling sources.
 GRAMMAR_LIBS ?=
 C_SRC ?= $(DEPS_DIR)/tree-sitter-c/src
 NASM_SRC ?= $(DEPS_DIR)/tree-sitter-nasm/src
+HTML_SRC ?= $(DEPS_DIR)/tree-sitter-html/src
+CSS_SRC ?= $(DEPS_DIR)/tree-sitter-css/src
 MD_SRC ?= $(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown/src
 MD_INLINE_SRC ?= $(DEPS_DIR)/tree-sitter-markdown/tree-sitter-markdown-inline/src
 C_REF ?=
 NASM_REF ?=
+HTML_REF ?= v0.23.2
+CSS_REF ?= v0.23.2
 MD_REF ?= split_parser
 
 UNAME_S := $(shell uname -s)
@@ -75,11 +83,11 @@ endif
 PREFIX ?= $(DEFAULT_PREFIX)
 BINDIR ?= $(PREFIX)/bin
 
-GRAMMAR_OBJECTS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o md-parser.o md-scanner.o md-inline-parser.o md-inline-scanner.o)
+GRAMMAR_OBJECTS := $(addprefix $(BUILD_DIR)/,c-parser.o nasm-parser.o html-parser.o html-scanner.o css-parser.o css-scanner.o md-parser.o md-scanner.o md-inline-parser.o md-inline-scanner.o)
 GRAMMAR_BUILD_FILES := $(GRAMMAR_OBJECTS) $(GRAMMAR_OBJECTS:.o=.d)
 ifeq ($(strip $(GRAMMAR_LIBS)),)
   GRAMMAR_OBJS := $(GRAMMAR_OBJECTS)
-  GRAMMAR_CONFIG_VALUE := sources $(C_SRC) $(NASM_SRC) $(MD_SRC) $(MD_INLINE_SRC) $(CC) $(CPPFLAGS) $(TS_CFLAGS) $(GRAMMAR_CFLAGS)
+  GRAMMAR_CONFIG_VALUE := sources $(C_SRC) $(NASM_SRC) $(HTML_SRC) $(CSS_SRC) $(MD_SRC) $(MD_INLINE_SRC) $(CC) $(CPPFLAGS) $(TS_CFLAGS) $(GRAMMAR_CFLAGS)
 else
   GRAMMAR_OBJS :=
   GRAMMAR_CONFIG_VALUE := libraries
@@ -147,13 +155,17 @@ $(BUILD_DIR)/$(1).o: $(2)/$(3).c $(GRAMMAR_CONFIG) | $(BUILD_DIR)
 endef
 $(eval $(call compile_grammar,c-parser,$(C_SRC),parser))
 $(eval $(call compile_grammar,nasm-parser,$(NASM_SRC),parser))
+$(eval $(call compile_grammar,html-parser,$(HTML_SRC),parser))
+$(eval $(call compile_grammar,html-scanner,$(HTML_SRC),scanner))
+$(eval $(call compile_grammar,css-parser,$(CSS_SRC),parser))
+$(eval $(call compile_grammar,css-scanner,$(CSS_SRC),scanner))
 $(eval $(call compile_grammar,md-parser,$(MD_SRC),parser))
 $(eval $(call compile_grammar,md-scanner,$(MD_SRC),scanner))
 $(eval $(call compile_grammar,md-inline-parser,$(MD_INLINE_SRC),parser))
 $(eval $(call compile_grammar,md-inline-scanner,$(MD_INLINE_SRC),scanner))
 
 # Give a useful message for absent generated parser sources.
-$(C_SRC)/parser.c $(NASM_SRC)/parser.c $(MD_SRC)/parser.c $(MD_SRC)/scanner.c $(MD_INLINE_SRC)/parser.c $(MD_INLINE_SRC)/scanner.c:
+$(C_SRC)/parser.c $(NASM_SRC)/parser.c $(HTML_SRC)/parser.c $(HTML_SRC)/scanner.c $(CSS_SRC)/parser.c $(CSS_SRC)/scanner.c $(MD_SRC)/parser.c $(MD_SRC)/scanner.c $(MD_INLINE_SRC)/parser.c $(MD_INLINE_SRC)/scanner.c:
 	@echo "Missing $@; run 'make deps' or set the grammar source paths/GRAMMAR_LIBS." >&2; exit 1
 
 # Explicit network operation. Existing checkouts are never updated or overwritten.
@@ -161,6 +173,8 @@ deps:
 	mkdir -p "$(DEPS_DIR)"
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-c" ]; then $(GIT) clone $(if $(strip $(C_REF)),--branch "$(C_REF)") --depth 1 https://github.com/tree-sitter/tree-sitter-c.git "$(DEPS_DIR)/tree-sitter-c"; fi
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-nasm" ]; then $(GIT) clone $(if $(strip $(NASM_REF)),--branch "$(NASM_REF)") --depth 1 https://github.com/naclsn/tree-sitter-nasm.git "$(DEPS_DIR)/tree-sitter-nasm"; fi
+	@if [ ! -d "$(DEPS_DIR)/tree-sitter-html" ]; then $(GIT) clone $(if $(strip $(HTML_REF)),--branch "$(HTML_REF)") --depth 1 https://github.com/tree-sitter/tree-sitter-html.git "$(DEPS_DIR)/tree-sitter-html"; fi
+	@if [ ! -d "$(DEPS_DIR)/tree-sitter-css" ]; then $(GIT) clone $(if $(strip $(CSS_REF)),--branch "$(CSS_REF)") --depth 1 https://github.com/tree-sitter/tree-sitter-css.git "$(DEPS_DIR)/tree-sitter-css"; fi
 	@if [ ! -d "$(DEPS_DIR)/tree-sitter-markdown" ]; then $(GIT) clone $(if $(strip $(MD_REF)),--branch "$(MD_REF)") --depth 1 https://github.com/tree-sitter-grammars/tree-sitter-markdown.git "$(DEPS_DIR)/tree-sitter-markdown"; fi
 	@for f in $(foreach f,$(call grammar_files_in,$(DEPS_DIR)),"$(f)"); do test -f "$$f" || { echo "Missing generated source: $$f" >&2; exit 1; }; done
 

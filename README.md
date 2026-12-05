@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md) · [User guide](docs/guide.md)
 
-SkyVim is a Vim-style terminal editor for code, Markdown, images, and binary files. It is written in a single C11 source file and runs on macOS and Linux.
+SkyVim is a Vim-style terminal editor for code, Markdown, HTML, images, and binary files. It is written in a single C11 source file and runs on macOS and Linux.
 
 ![SkyVim rendering Markdown with a synchronized outline, a table, a callout, and a highlighted code block](docs/screenshots/markdown.png)
 
@@ -27,31 +27,35 @@ make -j4
 
 Run `make install` to install the `svim` command. See the [build guide](docs/guide.md#build-and-install) for older distribution packages, installation paths, and optional JPEG support.
 
+If you're updating an existing checkout, run `make deps` again before building to fetch the HTML and CSS grammars.
+
 ## Quick start
 
 - Run `svim README.md skyvim.c` to open both files. Click a tab to switch, or use `:edit <file>` to open another.
 - Move with `h`, `j`, `k`, `l` or the arrow keys. Press `i` to edit and `Esc` to return to Normal mode.
 - Use `/text` to search, `:write` to save, and `:quit` to exit. Press `Space` and pause for Which-key.
-- Open the terminal with `Ctrl+/` or `:terminal`. Run `svim docs/screenshots/markdown.png` in a graphics-capable terminal to try image preview.
+- Open a Markdown or HTML file for a rendered view. Press `i` to edit its current source line, or use `s` in Normal mode to switch between the rendered view and full source.
+- Open the terminal with `Ctrl+/` or `:terminal`. In a terminal with Kitty graphics support, run `svim docs/screenshots/markdown.png` and use `+` and `-` to zoom.
 
 ## Features
 
 - **Modal editing** with tabs, Visual selection, undo, live search, Which-key, and command completion.
-- **Code editing** with Tree-sitter highlighting for C and NASM, rainbow brackets, and indentation guides.
+- **Code editing** with Tree-sitter highlighting for C, NASM, HTML, CSS, and Markdown, plus rainbow brackets and indentation guides for C and NASM.
 - **Markdown** with live rendering, a synchronized outline, heading folds, wrapped tables, tasks, links, footnotes, and formatting shortcuts.
-- **Image previews** for local PNG and optional JPEG, in Markdown or directly, on terminals with Kitty graphics support.
+- **HTML preview** with common CSS text and block styles from inline declarations, style blocks, and local stylesheets.
+- **Image previews** for local PNG and optional JPEG, in Markdown or directly. The standalone viewer adds zoom, pan, and a details sidebar.
 - **Embedded terminal** for running bash, zsh, and tools such as clang alongside the current document.
 - **HEX editor** with byte editing, byte-pattern and text search, UTF-8 preview, and paged storage for large binaries.
 
 ## Screenshots
 
-| Code editing | HEX editor |
+| HTML preview and source editing | Image preview |
 | --- | --- |
-| ![C syntax highlighting, rainbow brackets, and live search matches](docs/screenshots/code.png) | ![HEX editor showing highlighted search matches and a UTF-8 preview](docs/screenshots/hex.png) |
+| ![HTML preview with only the current line shown as highlighted source in Insert mode](docs/screenshots/html.png) | ![A landscape image with a right-hand sidebar showing dimensions, format, and file metadata](docs/screenshots/image.png) |
 
-| Embedded terminal | Image preview |
+| Code editing | Embedded terminal |
 | --- | --- |
-| ![Compiling and running a C program in the terminal pane beside the Markdown outline](docs/screenshots/terminal.png) | ![A PNG landscape centered in SkyVim's read-only image view](docs/screenshots/image.png) |
+| ![C syntax highlighting, rainbow brackets, and live search matches](docs/screenshots/code.png) | ![Compiling and running a C program in the terminal pane beside the Markdown outline](docs/screenshots/terminal.png) |
 
 ## Roadmap
 

@@ -5,6 +5,7 @@
 - [Build and install](#build-and-install)
 - [Edit and navigate](#edit-and-navigate)
 - [Write Markdown](#write-markdown)
+- [Preview and edit HTML](#preview-and-edit-html)
 - [Preview images](#preview-images)
 - [Use the embedded terminal](#use-the-embedded-terminal)
 - [Inspect and edit binary files](#inspect-and-edit-binary-files)
@@ -21,7 +22,7 @@ make -j4
 ./svim README.md
 ```
 
-Use a UTF-8 locale and a true-color terminal. A [Nerd Font](https://www.nerdfonts.com/) provides the default icons. The `make deps` target fetches the generated C, NASM, and Markdown parsers. Subsequent builds use those files offline. If the parsers are already in the older `grammars/` layout, use `make -j4 DEPS_DIR=grammars`.
+Use a UTF-8 locale and a true-color terminal. A [Nerd Font](https://www.nerdfonts.com/) provides the default icons. The `make deps` target fetches the generated C, NASM, HTML, CSS, and Markdown parsers. Subsequent builds use those files offline. If you keep the parsers in `grammars/`, use `make deps DEPS_DIR=grammars` to fill in any missing parsers.
 
 ### Install to your account
 
@@ -63,7 +64,7 @@ make -j4
 make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0 -DNERD_BATTERY_ICONS=0'
 ```
 
-For a custom grammar checkout, set `DEPS_DIR` or the individual `C_SRC`, `NASM_SRC`, `MD_SRC`, and `MD_INLINE_SRC` paths. Use `GRAMMAR_LIBS` to link prebuilt libraries for all four grammar entry points. On fresh checkouts, `C_REF`, `NASM_REF`, and `MD_REF` select the branches or tags used by `make deps`. Markdown defaults to `split_parser`. Use `make help` to see the build targets and overrides.
+For a custom grammar checkout, set `DEPS_DIR` or the individual `C_SRC`, `NASM_SRC`, `HTML_SRC`, `CSS_SRC`, `MD_SRC`, and `MD_INLINE_SRC` paths. `GRAMMAR_LIBS` links prebuilt libraries for all six grammar entry points. On fresh checkouts, `C_REF`, `NASM_REF`, `HTML_REF`, `CSS_REF`, and `MD_REF` select branches or tags for `make deps`. HTML and CSS default to `v0.23.2`, and Markdown defaults to `split_parser`. Use `make help` for build targets and overrides.
 
 ## Edit and navigate
 
@@ -82,13 +83,13 @@ Text saves preserve LF, CRLF, and whether the file ends in a newline. SkyVim rel
 
 ### Search and discover commands
 
-- Press `/`, enter a search term, and press Enter. Matches update while you type. Use `n` or `N` to move forward or backward through the matches.
+- Press `/`, enter a search term, and press Enter. Matches update while you type and appear near the middle of the body when there is enough surrounding content. Use `n` or `N` to move forward or backward through the matches.
 - Press `:` to open the command prompt. Use Tab for completion and Esc to cancel.
 - In Normal mode, press `Space` or `d` and pause briefly for **Which-key**. Use `Space k` or `:help-keys` for shortcuts, and `Space c` or `:help-commands` for commands. Use arrows or the mouse wheel to turn pages, and `q` or Esc to close the panel.
 
 ![Which-key over a NASM source file](screenshots/which-key.png)
 
-Language-aware highlighting covers C (`.c`, `.h`), NASM (`.asm`, `.nasm`, `.inc`), and Markdown. The default Tree-sitter parsing limit is 4 MiB.
+Tree-sitter highlights C (`.c`, `.h`), NASM (`.asm`, `.nasm`, `.inc`), Markdown, HTML (`.html`, `.htm`), and CSS (`.css`), including CSS in HTML `<style>` blocks. The default syntax parsing limit is 4 MiB.
 
 ## Write Markdown
 
@@ -98,7 +99,7 @@ Open a `.md`, `.markdown`, `.mdown`, or `.mkd` file. Rendered view, soft wrap, a
 
 | Key or command | Action |
 | --- | --- |
-| `s` | Switch between source and rendered views. |
+| `s` / `:source` | Switch between source and rendered views. |
 | `Tab` | Fold or unfold a heading, or advance to the next table cell. |
 | `Ctrl+G` | In Normal mode or the terminal, cycle through the visible document, outline, and terminal. |
 | `j` / `k`, `Tab`, Enter, Esc in the outline | Select a heading, fold it, jump to it, or return to the document. |
@@ -128,11 +129,20 @@ Press `v` on Markdown prose, select the text, and enter a formatting shortcut. R
 
 The renderer supports fenced code, callouts such as `> [!TIP]`, task lists, links, footnotes, and common math such as `$a^2+b^2=c^2$`. Some math displays as Unicode approximations. Extra rendering also covers forms such as `H~2~O`, `x^2^`, `:rocket:`, `++underlined++`, `<mark>highlighted</mark>`, HTML comments, details blocks, and definition lists. These display transformations preserve the Markdown source.
 
+## Preview and edit HTML
+
+Run `svim index.html` to open the rendered page. Use the arrow keys, `h` `j` `k` `l`, or the mouse to move through the preview. On rendered text, press `i` to reveal and edit its source line. Moving the caret in Insert mode reveals the new line and renders the previous one again. Press Esc for the full rendered view, or use `s` or `:source` in Normal mode to switch to the complete source. `:html-preview` also toggles the view.
+
+![HTML preview with one highlighted source line open for editing](screenshots/html.png)
+
+The preview reads the current buffer, including unsaved edits. It applies inline styles, `<style>` blocks, and relative links such as `<link rel="stylesheet" href="styles.css">`. Common CSS selectors and declarations cover text color, backgrounds, emphasis, alignment, spacing, and `display: none`. Reopen the preview to pick up changes to linked stylesheets. This mode is designed for static text and block layout and displays HTML images through their alternative text. HTML source over 256 KiB opens in source view.
+
 ## Preview images
 
 Use Kitty, Ghostty, or another terminal that answers the graphics capability probe. [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 
-- **Open a file directly.** Run `svim "diagram.png"` or `svim "photo.jpg"`. The read-only preview fits the body pane and follows window resizing. Use `:hex` to see the bytes and `:image` to return to the preview. Terminals without graphics support open the image in HEX view.
+- **Open a file directly.** Run `svim "diagram.png"` or `svim "photo.jpg"`. The viewer fits the image to the body pane. Use `+` and `-` to zoom, and the arrow keys to pan when the image extends past the viewport. A zoom of 100% means fit to the viewport. Use `s` or `:source` to switch between the image and HEX view. `:hex` and `:image` explicitly select a view. Terminals without graphics support open the file in HEX view.
+- **Read details.** The right sidebar opens automatically when the window is wide enough. Press `i` or use `:image-info` to toggle it. Use the mouse wheel over the sidebar, or focus it with `Ctrl+G` and use the arrow keys or Page Up and Page Down. It shows dimensions, file size, color, and any supported DPI and EXIF fields embedded in the image.
 - **Embed an image in Markdown.** Write `![Diagram](assets/diagram.png)` on its own line. Reference-style image links also work. Paths are relative to the Markdown file. Remote or unavailable images and terminals without graphics support show the text description.
 - The default build supports PNG. JPEG needs a build with libjpeg. Previews accept up to 4 MiB per file and 16,777,216 pixels. Launch with `SKYVIM_IMAGES=0 svim diagram.png` to disable graphics.
 
@@ -157,9 +167,11 @@ Open a binary with `svim packet.bin` or switch the current file to HEX view with
 | `/de ad be ef` | Search for a hexadecimal byte sequence. Press Enter to accept. |
 | `//channel` | Search for the bytes of a text string. Press Enter to accept. |
 | `n` / `N` | Move to the next or previous match. |
-| `s` | Toggle the ASCII and UTF-8 previews. |
+| `s` | Toggle ASCII and UTF-8 previews. For an image with an available graphics preview, switch between the image and HEX view. |
 | `:write` | Save the changes. |
 
 By default, binaries of 16 MiB or larger use paged storage.
+
+![HEX editor with highlighted search matches and a UTF-8 preview](screenshots/hex.png)
 
 SkyVim is released under the [MIT License](../LICENSE). The color palette is inspired by [Catppuccin Mocha](https://github.com/catppuccin/catppuccin).

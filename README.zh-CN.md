@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文 · [使用指南](docs/guide.zh-CN.md)
 
-SkyVim 是一个采用 Vim 风格操作的终端编辑器，可处理代码、Markdown、图片和二进制文件。项目使用单文件 C11 实现，支持 macOS 和 Linux。
+SkyVim 是一个采用 Vim 风格操作的终端编辑器，可处理代码、Markdown、HTML、图片和二进制文件。项目使用单文件 C11 实现，支持 macOS 和 Linux。
 
 ![SkyVim 的 Markdown 渲染界面，展示同步大纲、表格、提示块和高亮代码块](docs/screenshots/markdown.png)
 
@@ -27,31 +27,35 @@ make -j4
 
 执行 `make install` 安装 `svim` 命令。旧版发行版依赖、安装路径和可选 JPEG 支持见[编译指南](docs/guide.zh-CN.md#编译与安装)。
 
+从旧版本更新时，编译前再执行一次 `make deps`，获取新增的 HTML 和 CSS 语法。
+
 ## 基本用法
 
 - 运行 `svim README.zh-CN.md skyvim.c` 同时打开两个文件。点击标签页切换，或用 `:edit <文件>` 打开其他文件。
 - 用 `h`、`j`、`k`、`l` 或方向键移动光标。按 `i` 开始编辑，按 `Esc` 回到普通模式。
 - 用 `/文字` 搜索、`:write` 保存、`:quit` 退出。按下空格稍等片刻，可查看 Which-key 提示。
-- 用 `Ctrl+/` 或 `:terminal` 打开内置终端。在支持图形显示的终端中，可运行 `svim docs/screenshots/markdown.png` 体验图片预览。
+- 打开 Markdown 或 HTML 文件进入渲染视图。按 `i` 编辑当前行源码，在普通模式按 `s` 切换渲染视图和完整源码。
+- 用 `Ctrl+/` 或 `:terminal` 打开内置终端。在支持 Kitty 图形协议的终端中运行 `svim docs/screenshots/markdown.png`，可以用 `+` 和 `-` 缩放图片。
 
 ## 主要功能
 
 - **模态编辑**支持多标签、可视选择、撤销、即时搜索、Which-key 和命令补全。
-- **代码编辑**支持 C 和 NASM 的 Tree-sitter 语法高亮、彩虹括号和缩进指引。
+- **代码编辑**支持 C、NASM、HTML、CSS 和 Markdown 的 Tree-sitter 语法高亮，并为 C 和 NASM 提供彩虹括号和缩进指引。
 - **Markdown**支持实时渲染、同步大纲、标题折叠、表格软换行、任务列表、链接、脚注和格式化快捷键。
-- **图片预览**支持本地 PNG 和可选 JPEG，可直接打开或在 Markdown 中显示，终端需支持 Kitty 图形协议。
+- **HTML 预览**支持行内样式、`<style>` 和本地样式表中的常用 CSS 文本与块级样式。
+- **图片预览**支持直接打开或在 Markdown 中显示本地 PNG 和可选 JPEG。独立查看器提供缩放、平移和右侧详情栏。
 - **内置终端**可在当前文档旁运行 bash、zsh 和 clang 等工具。
 - **HEX 编辑器**支持修改字节、按字节序列或文本搜索、UTF-8 预览，以及大文件分页读取。
 
 ## 功能截图
 
-| 代码编辑 | HEX 编辑器 |
+| HTML 预览与源码编辑 | 图片预览 |
 | --- | --- |
-| ![C 语法高亮、彩虹括号和即时搜索结果](docs/screenshots/code.png) | ![HEX 编辑器展示搜索匹配和 UTF-8 预览](docs/screenshots/hex.png) |
+| ![HTML 在插入模式下仅显示当前行带高亮的源码，其余行继续渲染](docs/screenshots/html.png) | ![风景图和右侧详情栏，显示尺寸、格式和文件信息](docs/screenshots/image.png) |
 
-| 内置终端 | 图片预览 |
+| 代码编辑 | 内置终端 |
 | --- | --- |
-| ![保留 Markdown 大纲的同时，在内置终端编译并运行 C 程序](docs/screenshots/terminal.png) | ![SkyVim 只读图片视图中居中显示的 PNG 风景图](docs/screenshots/image.png) |
+| ![C 语法高亮、彩虹括号和即时搜索结果](docs/screenshots/code.png) | ![保留 Markdown 大纲的同时，在内置终端编译并运行 C 程序](docs/screenshots/terminal.png) |
 
 ## 未来方向
 

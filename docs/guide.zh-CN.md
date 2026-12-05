@@ -5,6 +5,7 @@
 - [编译与安装](#编译与安装)
 - [编辑与导航](#编辑与导航)
 - [编写 Markdown](#编写-markdown)
+- [预览与编辑 HTML](#预览与编辑-html)
 - [预览图片](#预览图片)
 - [使用内置终端](#使用内置终端)
 - [查看与编辑二进制文件](#查看与编辑二进制文件)
@@ -21,7 +22,7 @@ make -j4
 ./svim README.zh-CN.md
 ```
 
-使用 UTF-8 locale 和支持真彩色的终端。[Nerd Font](https://www.nerdfonts.com/)用于显示默认图标。`make deps` 下载 C、NASM 和 Markdown 已生成的解析器源码，之后可以离线编译。如果解析器已经存放在旧版的 `grammars/` 目录中，执行 `make -j4 DEPS_DIR=grammars`。
+使用 UTF-8 locale 和支持真彩色的终端。安装 Nerd Font 后可显示默认图标。`make deps` 下载 C、NASM、HTML、CSS 和 Markdown 的解析器源码，之后可以离线编译。如果使用 `grammars/` 目录存放解析器，可用 `make deps DEPS_DIR=grammars` 补齐缺少的语法。 [Nerd Font](https://www.nerdfonts.com/)
 
 ### 安装到当前账户
 
@@ -63,7 +64,7 @@ make -j4
 make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0 -DNERD_BATTERY_ICONS=0'
 ```
 
-如果解析器源码放在自定义位置，可设置 `DEPS_DIR`，或分别指定 `C_SRC`、`NASM_SRC`、`MD_SRC` 和 `MD_INLINE_SRC`。可通过 `GRAMMAR_LIBS` 链接提供四个语法入口的预编译库。首次下载时，`C_REF`、`NASM_REF` 和 `MD_REF` 可为 `make deps` 指定分支或标签，Markdown 默认使用 `split_parser`。运行 `make help` 可查看构建目标和可配置参数。
+如果解析器源码放在自定义位置，可设置 `DEPS_DIR`，或分别指定 `C_SRC`、`NASM_SRC`、`HTML_SRC`、`CSS_SRC`、`MD_SRC` 和 `MD_INLINE_SRC`。`GRAMMAR_LIBS` 可链接提供六个语法入口的预编译库。首次下载时，可用 `C_REF`、`NASM_REF`、`HTML_REF`、`CSS_REF` 和 `MD_REF` 指定分支或标签。HTML 和 CSS 默认使用 `v0.23.2`，Markdown 默认使用 `split_parser`。运行 `make help` 可查看构建目标和可配置参数。
 
 ## 编辑与导航
 
@@ -82,13 +83,13 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 ### 搜索与快捷键帮助
 
-- 按 `/` 输入搜索文字，匹配结果会随输入更新。回车确认后，按 `n` 或 `N` 跳到下一个或上一个匹配。
+- 按 `/` 输入搜索文字，匹配结果会随输入更新。上下文足够时，匹配会显示在正文中间附近。回车确认后，按 `n` 或 `N` 跳到下一个或上一个匹配。
 - 按 `:` 打开命令输入框，按 Tab 补全，按 Esc 取消。
 - 在普通模式按空格或 `d`，稍等片刻可查看 **Which-key** 的后续按键提示。用 `Space k` 或 `:help-keys` 查看快捷键，用 `Space c` 或 `:help-commands` 查看命令列表。按方向键或滚轮翻页，按 `q` 或 Esc 关闭帮助。
 
 ![NASM 源码及 Which-key 快捷键提示](screenshots/which-key.png)
 
-语法高亮支持 C（`.c`、`.h`）、NASM（`.asm`、`.nasm`、`.inc`）和 Markdown。Tree-sitter 默认解析上限为 4 MiB。
+Tree-sitter 语法高亮支持 C（`.c`、`.h`）、NASM（`.asm`、`.nasm`、`.inc`）、Markdown、HTML（`.html`、`.htm`）和 CSS（`.css`），包括 HTML 的 `<style>` 代码块。语法解析的默认上限为 4 MiB。
 
 ## 编写 Markdown
 
@@ -98,7 +99,7 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 | 按键或命令 | 操作 |
 | --- | --- |
-| `s` | 切换源码和渲染视图。 |
+| `s` / `:source` | 切换源码和渲染视图。 |
 | `Tab` | 折叠或展开标题，或前往下一个表格单元格。 |
 | `Ctrl+G` | 在普通模式或终端内按下，可在可见的正文、大纲和终端之间切换焦点。 |
 | 大纲中的 `j` / `k`、`Tab`、回车、Esc | 选择标题、切换折叠、跳转到标题或返回正文。 |
@@ -128,11 +129,20 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 渲染支持围栏代码块、`> [!TIP]` 等提示块、任务、链接、脚注和 `$a^2+b^2=c^2$` 等常用数学表达式。部分公式会显示为近似的 Unicode 字符。扩展渲染还支持 `H~2~O`、`x^2^`、`:rocket:`、`++下划线++`、`<mark>高亮</mark>`、HTML 注释、折叠块和定义列表。这些显示效果会保留 Markdown 原文。
 
+## 预览与编辑 HTML
+
+运行 `svim index.html` 打开渲染视图。用方向键、`h`、`j`、`k`、`l` 或鼠标移动光标。将光标放在渲染文字上，按 `i` 展开并编辑对应的源码行。插入模式下移动光标时，上一行会恢复渲染。按 Esc 返回完整预览，或在普通模式用 `s` 或 `:source` 切换到完整源码。`:html-preview` 也可以切换视图。
+
+![HTML 预览中展开当前行并高亮源码](screenshots/html.png)
+
+预览会使用当前缓冲区，包括未保存的修改。样式可以写在行内、`<style>` 中，也可以通过 `<link rel="stylesheet" href="styles.css">` 引用相对路径的本地 CSS。常用选择器和样式可控制文字颜色、背景、强调、对齐、间距及 `display: none`。修改外部样式表后，重新进入预览即可读取新版样式。当前预览适合静态文本和块级排版，HTML 图片显示替代文字。超过 256 KiB 的 HTML 默认打开源码视图。
+
 ## 预览图片
 
 使用 Kitty、Ghostty 或其他能够响应图形能力探测的终端。 [Kitty 图形协议](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
 
-- **直接打开文件。** 运行 `svim "diagram.png"` 或 `svim "photo.jpg"`。只读预览会适应正文区和窗口尺寸。用 `:hex` 查看字节，用 `:image` 切回预览。终端缺少图形支持时，文件会以 HEX 视图打开。
+- **直接打开文件。** 运行 `svim "diagram.png"` 或 `svim "photo.jpg"`。图片会适应正文区，用 `+` 和 `-` 缩放，超出视口时用方向键平移。缩放比例的 100% 表示适应视口。按 `s` 或用 `:source` 切换图片与 HEX 视图，也可以用 `:hex` 和 `:image` 直接选择视图。终端缺少图形支持时，文件会以 HEX 视图打开。
+- **查看详情。** 窗口足够宽时默认打开右侧详情栏。按 `i` 或用 `:image-info` 切换显示。鼠标放在侧栏上可滚动，也可用 `Ctrl+G` 将焦点移到侧栏，再用方向键或翻页键查看。侧栏显示尺寸、文件大小、色彩，以及图片内可读取的 DPI 和 EXIF 信息。
 - **在 Markdown 中插入图片。** 单独一行写 `![示意图](assets/diagram.png)`，也支持引用式链接。相对路径以 Markdown 文件所在目录为准。远程图片、无法读取的图片和终端缺少图形支持时会显示文字说明。
 - 默认构建支持 PNG，JPEG 需要编译时启用 libjpeg。预览上限为 4 MiB 和 16,777,216 像素。用 `SKYVIM_IMAGES=0 svim diagram.png` 启动可禁用图形显示。
 
@@ -157,9 +167,11 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 | `/de ad be ef` | 搜索十六进制字节序列，按回车确认。 |
 | `//channel` | 搜索字符串对应的文本字节，按回车确认。 |
 | `n` / `N` | 跳到下一个或上一个匹配。 |
-| `s` | 在 ASCII 和 UTF-8 预览之间切换。 |
+| `s` | 切换 ASCII 和 UTF-8 预览。对于可显示预览的图片，切换图片与 HEX 视图。 |
 | `:write` | 保存修改。 |
 
 默认情况下，16 MiB 及以上的二进制文件使用分页存储。
+
+![HEX 编辑器中的搜索高亮和 UTF-8 预览](screenshots/hex.png)
 
 SkyVim 采用 [MIT 许可证](../LICENSE)，配色参考了 [Catppuccin Mocha](https://github.com/catppuccin/catppuccin)。
