@@ -32,6 +32,7 @@ If you're updating an existing checkout, run `make deps` again before building t
 ## Quick start
 
 - Run `svim README.md skyvim.c` to open both files. Click a tab to switch, or use `:edit <file>` to open another.
+- Press `Space e` in Normal mode or enter `:files` to browse files. Use `Enter` to open the selected file as a tab.
 - Move with `h`, `j`, `k`, `l` or the arrow keys. Press `i` to edit and `Esc` to return to Normal mode.
 - Use `/text` to search, `:write` to save, and `:quit` to exit. Press `Space` and pause for Which-key.
 - Open a Markdown or HTML file for a rendered view. Press `i` to edit its current source line, or use `s` in Normal mode to switch between the rendered view and full source.
@@ -40,6 +41,7 @@ If you're updating an existing checkout, run `make deps` again before building t
 ## Features
 
 - **Modal editing** with tabs, Visual selection, undo, live search, Which-key, and command completion.
+- **File manager** with three-pane browsing, image and document previews, automatic directory refresh, batch deletion, and undo. [File manager guide](docs/guide.md#browse-files)
 - **Code editing** with Tree-sitter highlighting for C, NASM, HTML, CSS, and Markdown, plus rainbow brackets and indentation guides for C and NASM.
 - **Markdown** with live rendering, a synchronized outline, heading folds, wrapped tables, tasks, links, footnotes, and formatting shortcuts.
 - **HTML preview** with common CSS text and block styles from inline declarations, style blocks, and local stylesheets.
@@ -48,6 +50,8 @@ If you're updating an existing checkout, run `make deps` again before building t
 - **HEX editor** with byte editing, byte-pattern and text search, UTF-8 preview, and paged storage for large binaries.
 
 ## Screenshots
+
+![Three-pane file manager with a rendered Markdown preview and two files marked for a batch operation](docs/screenshots/files.png)
 
 | HTML preview and source editing | Image preview |
 | --- | --- |

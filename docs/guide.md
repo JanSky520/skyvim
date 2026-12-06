@@ -4,6 +4,7 @@
 
 - [Build and install](#build-and-install)
 - [Edit and navigate](#edit-and-navigate)
+- [Browse files](#browse-files)
 - [Write Markdown](#write-markdown)
 - [Preview and edit HTML](#preview-and-edit-html)
 - [Preview images](#preview-images)
@@ -90,6 +91,29 @@ Text saves preserve LF, CRLF, and whether the file ends in a newline. SkyVim rel
 ![Which-key over a NASM source file](screenshots/which-key.png)
 
 Tree-sitter highlights C (`.c`, `.h`), NASM (`.asm`, `.nasm`, `.inc`), Markdown, HTML (`.html`, `.htm`), and CSS (`.css`), including CSS in HTML `<style>` blocks. The default syntax parsing limit is 4 MiB.
+
+## Browse files
+
+Enter `:files` or press `Space e` in Normal mode. The centered window shows the parent directory on the left, the current directory in the middle, and a preview on the right. It starts in the active file's directory, or in the shell's working directory when no file is open.
+
+The preview shows directory contents, rendered Markdown and HTML, syntax-highlighted code, and local PNG or JPEG images. Image display uses Kitty graphics. JPEG support depends on the build. The lists refresh automatically when another program adds, removes, or renames entries. The current selection and any filename you are typing are preserved when possible.
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` or ↑ / ↓ | Move the selection. You can also click or scroll in the middle pane. |
+| `h` / `l` or ← / → | Go to the parent directory or enter the selected directory. |
+| `g` / `G` | Select the first or last entry. |
+| `Enter` | Enter a directory or open a file in a new tab. An already-open file keeps its existing tab and unsaved edits. |
+| `.` / `s` | Toggle hidden entries or switch the preview between rendering and source. |
+| `a` / `r` | Create an empty file or rename the selected file. Enter the name in the footer and press `Enter` to confirm or `Esc` to cancel. |
+| `Space` | Mark or unmark a file in the current directory for batch deletion. |
+| `d` | Delete the marked files, or the selected file when nothing is marked. |
+| `u` | Undo the latest file operation. |
+| `Esc` / `q` | Close the file manager. |
+
+Creating a file selects it in the list. Press `Enter` to open it. Renaming an open file updates its tab and save path while keeping unsaved edits. If any file in a deletion batch is open in a buffer, SkyVim displays a warning and leaves the entire batch in place.
+
+Undo can restore a batch of deleted files, reverse a rename, or remove a newly created file that is still empty and closed. An occupied destination blocks restoration. Undo history lasts until SkyVim exits, even if you close and reopen the file manager. Deleted files stay under `.skyvim-trash-*` in their original directory, where you can recover them manually after exiting.
 
 ## Write Markdown
 

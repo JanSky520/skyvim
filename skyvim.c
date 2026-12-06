@@ -25,6 +25,7 @@
 #include <ctype.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <locale.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -49,6 +50,7 @@
 #elif defined(__linux__)
 #include <sys/xattr.h>
 #include <sys/inotify.h>
+#include <sys/syscall.h>
 #include <glob.h>
 #endif
 
@@ -244,6 +246,7 @@ enum editorMode {
     X(IMAGE_INFO, "image-info", "Toggle image file information") \
     X(TEXT, "text", "Switch to text view") \
     X(EDIT, "edit", "Open file: edit <path>") \
+    X(FILES, "files", "Browse and preview files") \
     X(CLOSE, "close", "Close current buffer") \
     X(TABLE_FORMAT, "tablefmt", "Format Markdown table") \
     X(MD_STATS, "mdstats", "Markdown statistics") \
@@ -847,6 +850,11 @@ static int64_t kittyQueryUntil;
 static unsigned kittyNextImageId;
 static int imageDrawPending;
 static void editorClearImages(void);
+static int editorFilesActive(void);
+static void editorOpenFiles(void);
+static void editorCloseFiles(void);
+static void filesFreeHistory(void);
+static void filesNoteSavedFile(const struct stat *before, const struct stat *after);
 static void editorTerminalResize(int rows);
 static int editorTerminalLayout(void);
 static int editorTerminalFocused(void);
@@ -2418,7 +2426,7 @@ static void editorDeleteCurrentLine(void) {
     E.cx = 0;
 }
 
-static char *editorNewFilePath(const char *filename) {
+static char *editorPathWithResolvedParent(const char *filename) {
     const char *slash = strrchr(filename, '/');
     const char *name = slash ? slash + 1 : filename;
     if (!*name || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
@@ -2467,13 +2475,20 @@ static char *editorNewFilePath(const char *filename) {
     if (path[dirlen - 1] != '/') path[dirlen++] = '/';
     memcpy(path + dirlen, name, namelen + 1);
     free(parent);
+    return path;
+}
+
+static char *editorNewFilePath(const char *filename) {
+    char *path = editorPathWithResolvedParent(filename);
+    if (!path) return NULL;
+    struct stat st;
     if (lstat(path, &st) == 0) {
         free(path);
         errno = EEXIST;
         return NULL;
     }
     if (errno != ENOENT) {
-        saved_errno = errno;
+        int saved_errno = errno;
         free(path);
         errno = saved_errno;
         return NULL;
@@ -2481,14 +2496,21 @@ static char *editorNewFilePath(const char *filename) {
     return path;
 }
 
-static int editorSameFile(const struct stat *a, const struct stat *b) {
+static int editorSameFileContents(const struct stat *a, const struct stat *b) {
     if (a->st_dev != b->st_dev || a->st_ino != b->st_ino || a->st_size != b->st_size) return 0;
 #if defined(__APPLE__)
-    return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec &&
-           a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+    return a->st_mtimespec.tv_sec == b->st_mtimespec.tv_sec && a->st_mtimespec.tv_nsec == b->st_mtimespec.tv_nsec;
 #else
-    return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+    return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+#endif
+}
+
+static int editorSameFile(const struct stat *a, const struct stat *b) {
+    if (!editorSameFileContents(a, b)) return 0;
+#if defined(__APPLE__)
+    return a->st_ctimespec.tv_sec == b->st_ctimespec.tv_sec && a->st_ctimespec.tv_nsec == b->st_ctimespec.tv_nsec;
+#else
+    return a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 #endif
 }
 
@@ -3129,6 +3151,7 @@ static void editorSave(void) {
 #else
     replaced |= written.st_mtim.tv_sec != E.fileSnapshot.st_mtim.tv_sec || written.st_mtim.tv_nsec != E.fileSnapshot.st_mtim.tv_nsec;
 #endif
+    if (!E.newfile && !replaced) filesNoteSavedFile(&st, &E.fileSnapshot);
     fileWatchDirty = 1;
     tmp[dirlen] = '\0';
     int dirfd = open(tmp, O_RDONLY | O_DIRECTORY);
@@ -3425,6 +3448,7 @@ static void syntaxReclaimBufferPaint(editorConfig *buffer){
     buffer->syntaxCacheFirst=buffer->syntaxCacheEnd=0;buffer->syntaxPaintDirty=1;
 }
 static void syntaxReclaimInactivePaint(void){
+    if (editorFilesActive()) return;
     size_t total=syntaxPaintCacheBytes(activeBuffer);
     for(size_t i=0;i<bufferCount;i++)if(buffers[i]&&buffers[i]!=activeBuffer)total+=syntaxPaintCacheBytes(buffers[i]);
     for(size_t i=0;i<bufferCount&&total>SKYVIM_GLOBAL_PAINT_BYTES;i++){
@@ -3606,38 +3630,43 @@ static void editorFreeSyntax(void) {
     E.syntaxLanguage = SYNTAX_NONE;
 }
 
+static enum syntaxLanguage editorSyntaxLanguageForFilename(const char *filename) {
+    const char *base = strrchr(filename, '/');
+    base = base ? base + 1 : filename;
+    const char *ext = strrchr(base, '.');
+    if (!ext) return SYNTAX_NONE;
+    if (!strcasecmp(ext, ".md") || !strcasecmp(ext, ".markdown") || !strcasecmp(ext, ".mdown") || !strcasecmp(ext, ".mkd")) return SYNTAX_MARKDOWN;
+    if (!strcasecmp(ext, ".asm") || !strcasecmp(ext, ".nasm") || !strcasecmp(ext, ".inc")) return SYNTAX_NASM;
+    if (!strcmp(ext, ".c") || !strcmp(ext, ".h")) return SYNTAX_C;
+    if (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm")) return SYNTAX_HTML;
+    if (!strcasecmp(ext, ".css")) return SYNTAX_CSS;
+    return SYNTAX_NONE;
+}
+
 static int editorInitTreeSitter(void) {
     if (E.hexView || !E.filename) return 0;
-    const char *base = strrchr(E.filename, '/');
-    base = base ? base + 1 : E.filename;
-    const char *ext = strrchr(base, '.');
-    if (!ext) return 0;
     const TSLanguage *language;
     TSQuery **shared;
     const char *query;
-    if (!strcasecmp(ext, ".md") || !strcasecmp(ext, ".markdown") || !strcasecmp(ext, ".mdown") || !strcasecmp(ext, ".mkd")) {
-        E.syntaxLanguage = SYNTAX_MARKDOWN;
+    E.syntaxLanguage = editorSyntaxLanguageForFilename(E.filename);
+    if (E.syntaxLanguage == SYNTAX_MARKDOWN) {
         if (!E.mdViewInitialized) { E.mdViewInitialized=1; E.mdWrap=E.mdOutline=1; E.mdWrapRow=-1; }
         language = tree_sitter_markdown();
         shared = &sharedMarkdownQuery;
         query = markdownHighlightQuery;
-    } else if (!strcasecmp(ext, ".asm") || !strcasecmp(ext, ".nasm") || !strcasecmp(ext, ".inc")) {
-        E.syntaxLanguage = SYNTAX_NASM;
+    } else if (E.syntaxLanguage == SYNTAX_NASM) {
         language = tree_sitter_nasm();
         shared = &sharedNasmQuery;
         query = nasmHighlightQuery;
-    } else if (!strcmp(ext, ".c") || !strcmp(ext, ".h")) {
-        E.syntaxLanguage = SYNTAX_C;
+    } else if (E.syntaxLanguage == SYNTAX_C) {
         language = tree_sitter_c();
         shared = &sharedCQuery;
         query = cHighlightQuery;
-    } else if (!strcasecmp(ext, ".html") || !strcasecmp(ext, ".htm")) {
-        E.syntaxLanguage = SYNTAX_HTML;
+    } else if (E.syntaxLanguage == SYNTAX_HTML) {
         language = tree_sitter_html();
         shared = &sharedHtmlQuery;
         query = htmlHighlightQuery;
-    } else if (!strcasecmp(ext, ".css")) {
-        E.syntaxLanguage = SYNTAX_CSS;
+    } else if (E.syntaxLanguage == SYNTAX_CSS) {
         language = tree_sitter_css();
         shared = &sharedCssQuery;
         query = cssHighlightQuery;
@@ -7499,12 +7528,15 @@ static const char *editorMarkdownRowBackground(const erow *row, int active) {
     return active ? MOCHA_SURFACE_BG : MOCHA_BASE_BG;
 }
 
+enum markdownRangePaint { MARKDOWN_CELL, MARKDOWN_ROW, MARKDOWN_PREVIEW };
+
 static void editorDrawMarkdownRange(abuf *ab, erow *row, int start, int columns,
-                                    const char *rowBG, int wholeRow) {
+                                    const char *rowBG, enum markdownRangePaint paintMode) {
     if (columns <= 0) return;
     int limit = start > INT_MAX - columns ? INT_MAX : start + columns;
     markdownRowPaint *paint = row->mdPaint;
     int y = (int)(row - E.row);
+    int wholeRow = paintMode != MARKDOWN_CELL;
     int selectedFirst, selectedEnd, selectedNewline;
     int selected = editorVisualRow(editorVisualRange(), y, &selectedFirst, &selectedEnd, &selectedNewline);
     const char *lineBG = wholeRow ? (y == E.cy ? MOCHA_SURFACE_BG : MOCHA_BASE_BG) : rowBG;
@@ -7516,7 +7548,11 @@ static void editorDrawMarkdownRange(abuf *ab, erow *row, int start, int columns,
         if ((run.hl&255u)==MD_TABLE_CELL && !(run.hl&MD_TABLE_CELL_VIRTUAL) && E.cx>=(int)run.from && E.cx<=(int)run.to) {cellFrom=run.from;cellTo=run.to;hasCell=1;break;}
     }
     int oldAttrs = 0;
-    if (strcmp(rowBG,lineBG)) { abAppend(ab,rowBG,strlen(rowBG)); abAppend(ab,"\x1b[K",3); oldBG=rowBG; }
+    if (strcmp(rowBG,lineBG)) {
+        abAppend(ab,rowBG,strlen(rowBG));
+        if (paintMode == MARKDOWN_ROW) abAppend(ab,"\x1b[K",3);
+        oldBG=rowBG;
+    }
     markdownIterator it = {0}; markdownDisplayUnit u;
     if (start > 0) {
         if(paint->layoutCount)it=editorMarkdownSeek(row,start,1);
@@ -7601,14 +7637,14 @@ static void editorDrawMarkdownRange(abuf *ab, erow *row, int start, int columns,
     abAppend(ab, lineBG, strlen(lineBG)); abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
 }
 
-static void editorDrawWrappedTableRow(abuf *ab, erow *row, const markdownTableWrap *table, int part) {
+static void editorDrawWrappedTableRow(abuf *ab, erow *row, const markdownTableWrap *table, int part, int eraseToEnd) {
     int rule = row->mdPaint->tableStyle == 2;
     int active = row == &E.row[E.cy];
     const char *rowBG = editorMarkdownRowBackground(row, active);
     const char *border = editorMarkdownTableBorder(row->mdPaint->tableStyle, active);
     size_t borderLen = strlen(border);
     abAppend(ab, rowBG, strlen(rowBG));
-    abAppend(ab, "\x1b[K", 3);
+    if (eraseToEnd) abAppend(ab, "\x1b[K", 3);
     abAppend(ab, border, borderLen);
     if (rule) editorMarkdownDrawJunction(ab, MD_JUNCTION_LEFT);
     else editorMarkdownGlyph(ab, "│", "|");
@@ -7626,7 +7662,7 @@ static void editorDrawWrappedTableRow(abuf *ab, erow *row, const markdownTableWr
             editorDrawSpaces(ab, left);
             if (size) {
                 abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
-                editorDrawMarkdownRange(ab, row, span->left, size, cellBG, 0);
+                editorDrawMarkdownRange(ab, row, span->left, size, cellBG, MARKDOWN_CELL);
             }
             editorDrawSpaces(ab, width - left - size);
             abAppend(ab, rowBG, strlen(rowBG));
@@ -7638,11 +7674,12 @@ static void editorDrawWrappedTableRow(abuf *ab, erow *row, const markdownTableWr
     abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
 }
 
-static void editorDrawRow(abuf *ab, erow *row) {
+static void editorDrawRow(abuf *ab, erow *row, int eraseToEnd) {
     int columns = mdDrawColumns>0?mdDrawColumns:editorTextColumns();
     int fileY = (int)(row - E.row);
     if (editorMarkdownRendered(row, fileY, E.mode, E.cy)) {
-        editorDrawMarkdownRange(ab, row, E.coloff, columns, editorMarkdownRowBackground(row, fileY == E.cy), 1);
+        editorDrawMarkdownRange(ab, row, E.coloff, columns, editorMarkdownRowBackground(row, fileY == E.cy),
+                                eraseToEnd ? MARKDOWN_ROW : MARKDOWN_PREVIEW);
         return;
     }
     int guideVisible = INDENT_GUIDES && editorGuideOnRow(&E.guide, fileY) && E.guide.column >= E.coloff && E.guide.column - E.coloff < columns;
@@ -7937,7 +7974,7 @@ static void editorDrawRows(abuf *ab, int begin, int end) {
         if (fileY > last) {
             abAppend(row, MOCHA_OVERLAY "~" MOCHA_TEXT, sizeof(MOCHA_OVERLAY "~" MOCHA_TEXT) - 1);
         } else if (v.table) {
-            editorDrawWrappedTableRow(row, &E.row[fileY], editorWrappedTable(fileY), v.left);
+            editorDrawWrappedTableRow(row, &E.row[fileY], editorWrappedTable(fileY), v.left, 1);
         } else if (!v.image && fileY < E.numrows) {
             int saved=E.coloff;
             if (v.indent) {
@@ -7965,7 +8002,7 @@ static void editorDrawRows(abuf *ab, int begin, int end) {
                 if (bg != lineBG) abAppend(row, lineBG, strlen(lineBG));
             }
             if(v.wrapped){E.coloff=v.left;mdDrawColumns=v.end-v.left;if(mdDrawColumns<=0)mdDrawColumns=1;}
-            editorDrawRow(row,&E.row[fileY]);mdDrawColumns=0;E.coloff=saved;
+            editorDrawRow(row,&E.row[fileY],1);mdDrawColumns=0;E.coloff=saved;
         }
         /* A trailing newline (or empty file) has a real editable blank line. */
         if (active) abAppend(row, MOCHA_BASE_BG, sizeof(MOCHA_BASE_BG) - 1);
@@ -8079,6 +8116,7 @@ static void editorPlaceImage(abuf *ab, const kittyPlacement *place) {
 /* Reconcile placements after drawing the body, leaving the prompt, outline
    and Which-Key overlay outside the image rectangles. */
 static void editorDrawImages(abuf *ab, int overlayRows, int redraw) {
+    if (editorFilesActive()) return;
     kittyPlacement wanted[MD_VISIBLE_IMAGES];
     markdownImage *assets[MD_VISIBLE_IMAGES];
     int slots[MD_VISIBLE_IMAGES], kept[MD_VISIBLE_IMAGES] = {0};
@@ -9891,7 +9929,7 @@ static int editorTabIconWidth(int width) {
     return 0;
 }
 
-static int editorTabNameWidth(const char *name, int limit) {
+static int editorLabelWidth(const char *name, int limit) {
     int len = (int)strlen(name), rx = 0;
     for (int i = 0; i < len && rx <= limit;) {
         int width, cp;
@@ -9974,7 +10012,7 @@ static void editorDrawTabline(abuf *ab) {
 #endif
             abAppend(ab, active ? MOCHA_TEXT : MOCHA_SUBTEXT, strlen(active ? MOCHA_TEXT : MOCHA_SUBTEXT));
             int nameLimit = tabWidth - used - 3;
-            if (editorTabNameWidth(name, nameLimit) > nameLimit && nameLimit >= 2) {
+            if (editorLabelWidth(name, nameLimit) > nameLimit && nameLimit >= 2) {
                 used += editorDrawLabel(ab, name, nameLimit - 1);
                 const char *ellipsis = utf8Width(0x2026) == 1 ? "\u2026" : "~";
                 abAppend(ab, ellipsis, strlen(ellipsis)); used++;
@@ -10120,6 +10158,7 @@ static const prefixBinding prefixBindings[] = {
     {' ', 'q', 0, "Quit", CMD_QUIT},
     {' ', 'k', 0, "Shortcuts", CMD_KEYS},
     {' ', 'c', 0, "Commands", CMD_COMMANDS},
+    {' ', 'e', 0, "Files", CMD_FILES},
     {' ', ' ', 1, "Toggle task", CMD_TASK},
     {'d', 'd', 1, "Delete line", CMD_DELETE_LINE},
     {.prefix=' ', .key='m', .shortDescription="Markdown", .nextPrefix=PREFIX_MARKDOWN},
@@ -11171,7 +11210,7 @@ static void editorRefreshHtml(abuf *ab) {
             if (index==view.raw) {
                 if (raw<E.numrows) {
                     mdDrawColumns=G.screencols;
-                    editorDrawRow(row,&E.row[raw]);
+                    editorDrawRow(row,&E.row[raw],1);
                     mdDrawColumns=0;
                 }
             } else if (index<view.count) {
@@ -11214,7 +11253,7 @@ static void editorRefreshHtml(abuf *ab) {
     memcpy(oldClock,G.clockText,sizeof(oldClock));
 }
 
-static void editorRefreshScreen(void) {
+static void editorRefreshEditor(void) {
     static abuf ab = {NULL, 0, 0};
     static int oldRowoff = -1, oldColoff = -1;
     static int oldCy = -1, oldRx = -1, oldLast = -1, oldGutter = -1, oldCx = -1;
@@ -12168,6 +12207,7 @@ typedef struct htmlRenderer {
     int columns, indent, lineIndent, align, background, blockBackground, gap, space;
     int lastFg, lastBg, lastAttrs;
     int cssFiles;
+    int maxLines;
     TSPoint point;
     size_t lineFirst;
     int synthetic;
@@ -12581,7 +12621,7 @@ static void htmlCellStyle(htmlRenderer *doc, const int style[HTML_PROPERTIES]) {
 
 static htmlPreviewLine *htmlAddLine(htmlRenderer *doc) {
     htmlPreview *preview=doc->preview;
-    if (preview->count>=HTML_PREVIEW_LINES) {
+    if (preview->count>=(size_t)doc->maxLines) {
         preview->limited=1;
         return NULL;
     }
@@ -12875,7 +12915,7 @@ static void editorFreeHtmlPreview(void) {
     E.htmlPreview=NULL;
 }
 
-static void editorBuildHtmlPreview(int width) {
+static void editorBuildHtmlLayout(int width, int maxLines, int budget) {
     editorFreeHtmlPreview();
     E.htmlPreview=xmalloc(sizeof(*E.htmlPreview));
     *E.htmlPreview=(htmlPreview){.width=width,.sourceRows=E.numrows,.revision=E.mdRevision};
@@ -12894,7 +12934,7 @@ static void editorBuildHtmlPreview(int width) {
     }
     text[length]='\0';
     htmlRenderer doc={.preview=E.htmlPreview,.source=text,.length=length,
-        .rules=xmalloc(HTML_PREVIEW_RULES*sizeof(htmlRule)),.deadline=editorNowMs()+90,
+        .rules=xmalloc(HTML_PREVIEW_RULES*sizeof(htmlRule)),.deadline=editorNowMs()+budget,.maxLines=maxLines,
         .blockBackground=-1,.lastFg=-2,.lastBg=-2};
     TSNode root=ts_tree_root_node(E.syntaxTree);
     htmlCollectCss(&doc,root,0);
@@ -12905,6 +12945,10 @@ static void editorBuildHtmlPreview(int width) {
     free(doc.line.b);
     free(doc.rules);
     free(text);
+}
+
+static void editorBuildHtmlPreview(int width) {
+    editorBuildHtmlLayout(width,HTML_PREVIEW_LINES,90);
 }
 
 /* Only local, bounded regular files are read automatically. Image bytes travel
@@ -15082,6 +15126,7 @@ static void editorRunCommand(editorCommand command,const char *args) {
         case CMD_QUIT: case CMD_QUIT_FORCE: editorQuit(command==CMD_QUIT_FORCE); break;
         case CMD_CLOSE: case CMD_CLOSE_FORCE: editorCloseBuffer(activeIndex,command==CMD_CLOSE_FORCE); break;
         case CMD_EDIT: editorCommandEdit(args); break;
+        case CMD_FILES: editorOpenFiles(); break;
         case CMD_TERMINAL: editorCommandTerminal(args); break;
         case CMD_HEX: case CMD_TEXT:
             if (!E.filename) editorSetStatusMessage(" No file: :edit <file>");
@@ -15590,6 +15635,8 @@ static void editorCheckExternalFiles(void) {
 }
 
 static void editorFreeAllBuffers(void) {
+    if (editorFilesActive()) editorCloseFiles();
+    filesFreeHistory();
     editorTerminalFree();
 #if defined(__APPLE__)
     editorBatteryRelease();
@@ -15649,15 +15696,18 @@ static void initEditor(void) {
     E.syntaxDirty = 1;
 }
 
+static size_t editorBufferAtPath(const char *path) {
+    for (size_t i = 0; i < bufferCount; i++)
+        if (!strcmp(buffers[i]->canonicalPath, path)) return i;
+    return bufferCount;
+}
+
 static int editorEditPathMode(const char *name,int existing) {
     char *canonical = realpath(name, NULL);
     if (!canonical && errno == ENOENT && !existing) canonical = editorNewFilePath(name);
     if (!canonical) { editorSetStatusMessage(" Open failed: %s", strerror(errno)); return -1; }
-    for (size_t i = 0; i < bufferCount; i++) {
-        if (!strcmp(buffers[i]->canonicalPath, canonical)) {
-            free(canonical); editorActivateBuffer(i); return 0;
-        }
-    }
+    size_t opened = editorBufferAtPath(canonical);
+    if (opened < bufferCount) { free(canonical); editorActivateBuffer(opened); return 0; }
     if (bufferCount == bufferCapacity) {
         if (bufferCount >= SIZE_MAX / sizeof(*buffers) - 1) { free(canonical); editorSetStatusMessage(" Too many buffers"); return -1; }
         size_t capacity = editorGrowCapacity(bufferCapacity, bufferCount + 1);
@@ -15736,6 +15786,1330 @@ static void editorCloseBuffer(size_t index, int force) {
     editorEnsureTabVisible(); tabDirty = 1;
 }
 
+#define FILES_MAX_HEIGHT 38
+#define FILES_MAX_ENTRIES 20000
+#define FILES_PREVIEW_BYTES (32u * 1024u)
+#define FILES_PREVIEW_DELAY 80
+#define FILES_REFRESH_INTERVAL 300
+
+typedef struct filesEntry {
+    char *name;
+    unsigned char directory;
+    struct stat *marked;
+#if NERD_FILE_ICONS
+    const struct fileIcon *icon;
+#endif
+} filesEntry;
+
+typedef struct filesList {
+    filesEntry *entries;
+    size_t count, capacity, marked;
+    int limited;
+} filesList;
+
+typedef struct filesLayout {
+    int x, y, width, height;
+    int parent, current, preview, rows;
+} filesLayout;
+
+enum filesPrompt { FILES_BROWSE, FILES_RENAME, FILES_CREATE };
+enum filesUndoKind { FILES_UNDO_RENAME, FILES_UNDO_CREATE, FILES_UNDO_DELETE };
+
+typedef struct filesUndoEntry {
+    char *original, *current;
+    struct stat snapshot;
+    int pending;
+} filesUndoEntry;
+
+typedef struct filesUndoAction {
+    struct filesUndoAction *previous;
+    enum filesUndoKind kind;
+    size_t count;
+    char *trash;
+    filesUndoEntry entries[];
+} filesUndoAction;
+
+static filesUndoAction *filesHistory;
+
+typedef struct filesStamp {
+    struct stat info;
+    int error;
+} filesStamp;
+
+static struct {
+    int active, dirty, hidden, source, textRows, previewWidth, previewHeight, graphics, pasting;
+    int64_t previewAt, refreshAt;
+    size_t selected, currentTop, parentSelected;
+    char directory[PATH_MAX], parent[PATH_MAX], message[160];
+    enum filesPrompt prompt;
+    char name[NAME_MAX + 1], renameName[NAME_MAX + 1];
+    struct stat renameSource;
+    int nameLen, nameCursor;
+    filesList current, siblings;
+    filesStamp currentStamp, parentStamp, previewStamp;
+    int currentError, previewTracked;
+    abuf lines[FILES_MAX_HEIGHT], frame;
+    markdownImage *image;
+    unsigned imageId;
+} files;
+
+static int editorFilesActive(void) { return files.active; }
+
+static int filesSameIdentity(const struct stat *left, const struct stat *right) {
+    return left->st_dev == right->st_dev && left->st_ino == right->st_ino &&
+        (left->st_mode & S_IFMT) == (right->st_mode & S_IFMT);
+}
+
+static void filesNoteSavedFile(const struct stat *before, const struct stat *after) {
+    for (filesUndoAction *action = filesHistory; action; action = action->previous) {
+        if (action->kind == FILES_UNDO_RENAME && filesSameIdentity(before, &action->entries[0].snapshot))
+            action->entries[0].snapshot = *after;
+    }
+}
+
+static void filesFreeUndo(filesUndoAction *action) {
+    for (size_t i = 0; i < action->count; i++) {
+        free(action->entries[i].original);
+        free(action->entries[i].current);
+    }
+    if (action->trash) {
+        /* Only empty recovery directories are removed, including on exit. */
+        (void)rmdir(action->trash);
+        free(action->trash);
+    }
+    free(action);
+}
+
+static void filesFreeHistory(void) {
+    while (filesHistory) {
+        filesUndoAction *action = filesHistory;
+        filesHistory = action->previous;
+        filesFreeUndo(action);
+    }
+}
+
+static filesUndoAction *filesNewUndo(enum filesUndoKind kind, size_t count) {
+    size_t size = sizeof(filesUndoAction) + count * sizeof(filesUndoEntry);
+    filesUndoAction *action = xmalloc(size);
+    memset(action, 0, size);
+    action->kind = kind;
+    action->count = count;
+    return action;
+}
+
+static void filesPushUndo(filesUndoAction *action) {
+    action->previous = filesHistory;
+    filesHistory = action;
+}
+
+static char *filesCopyPath(const char *path) {
+    size_t length = strlen(path) + 1;
+    char *copy = xmalloc(length);
+    memcpy(copy, path, length);
+    return copy;
+}
+
+static void filesFreeList(filesList *list) {
+    for (size_t i=0;i<list->count;i++) {
+        free(list->entries[i].name);
+        free(list->entries[i].marked);
+    }
+    free(list->entries);
+    *list=(filesList){0};
+}
+
+static int filesCompare(const void *a, const void *b) {
+    const filesEntry *left=a, *right=b;
+    if (left->directory!=right->directory) return (int)right->directory-left->directory;
+    int order=strcasecmp(left->name,right->name);
+    return order?order:strcmp(left->name,right->name);
+}
+
+static void filesTransferMarks(filesList *before, filesList *after) {
+    if (!before->marked) return;
+    size_t i = 0, j = 0;
+    while (i < before->count && j < after->count) {
+        filesEntry *old = &before->entries[i], *next = &after->entries[j];
+        int order = filesCompare(old, next);
+        if (order == 0 && old->marked) {
+            next->marked = old->marked;
+            old->marked = NULL;
+            after->marked++;
+        }
+        if (order <= 0) i++;
+        if (order >= 0) j++;
+    }
+}
+
+static int filesReadList(const char *path, filesList *result) {
+    DIR *directory=opendir(path);
+    if (!directory) return -1;
+    filesList list={0};
+    int error=0;
+    for (;;) {
+        errno=0;
+        struct dirent *item=readdir(directory);
+        if (!item) { error=errno; break; }
+        const char *name=item->d_name;
+        if (!strcmp(name,".") || !strcmp(name,"..") || (!files.hidden && *name=='.')) continue;
+        if (list.count==FILES_MAX_ENTRIES) { list.limited=1; break; }
+        int isDirectory=item->d_type==DT_DIR;
+        if (item->d_type==DT_UNKNOWN || item->d_type==DT_LNK) {
+            struct stat statbuf;
+            isDirectory=fstatat(dirfd(directory),name,&statbuf,0)==0 && S_ISDIR(statbuf.st_mode);
+        }
+        if (list.count==list.capacity) {
+            list.capacity=editorGrowCapacity(list.capacity,list.count+1);
+            list.entries=xrealloc(list.entries,list.capacity*sizeof(*list.entries));
+        }
+        size_t length=strlen(name)+1;
+        char *copy=xmalloc(length);
+        memcpy(copy,name,length);
+        list.entries[list.count++]=(filesEntry){.name=copy,.directory=(unsigned char)isDirectory};
+    }
+    closedir(directory);
+    if (error) { filesFreeList(&list); errno=error; return -1; }
+    if (list.count>1) qsort(list.entries,list.count,sizeof(*list.entries),filesCompare);
+    *result=list;
+    return 0;
+}
+
+static const char *filesBasename(const char *path) {
+    const char *slash=strrchr(path,'/');
+    return slash && slash[1]?slash+1:path;
+}
+
+static void filesParent(char out[static PATH_MAX], const char *path) {
+    const char *slash=strrchr(path,'/');
+    size_t length=slash && slash>path?(size_t)(slash-path):1;
+    memcpy(out,path,length);
+    out[length]='\0';
+}
+
+static int filesJoin(char out[static PATH_MAX], const char *parent, const char *name) {
+    int n=snprintf(out,PATH_MAX,"%s%s%s",parent,strcmp(parent,"/")?"/":"",name);
+    return n>0 && n<PATH_MAX;
+}
+
+static size_t filesFind(const filesList *list, const char *name, size_t missing) {
+    if (name)
+        for (size_t i=0;i<list->count;i++) if (!strcmp(list->entries[i].name,name)) return i;
+    return missing;
+}
+
+static filesStamp filesStat(const char *path) {
+    filesStamp stamp = {0};
+    if (stat(path, &stamp.info) < 0) stamp.error = errno;
+    return stamp;
+}
+
+static int filesStampChanged(const filesStamp *old, const filesStamp *current) {
+    return old->error != current->error || (!current->error && !editorSameFile(&old->info, &current->info));
+}
+
+static void filesDropImage(void) {
+    if (!files.imageId) return;
+    char command[64];
+    size_t length=editorDeleteImage(command,files.imageId);
+    (void)writeFull(STDOUT_FILENO,command,length);
+    files.imageId=0;
+}
+
+static void filesResetPreview(void) {
+    filesDropImage();
+    free(files.image);
+    files.image=NULL;
+    files.textRows=0;
+    files.previewTracked=0;
+    for (size_t i=0;i<FILES_MAX_HEIGHT;i++) files.lines[i].len=0;
+}
+
+static void filesSchedulePreview(void) {
+    filesResetPreview();
+    files.previewAt=files.current.count?editorNowMs()+FILES_PREVIEW_DELAY:0;
+    files.dirty=1;
+}
+
+static void filesReloadParent(filesStamp stamp) {
+    filesFreeList(&files.siblings);
+    files.parentStamp = stamp;
+    files.parentSelected = SIZE_MAX;
+    if (!stamp.error && filesReadList(files.parent, &files.siblings) == 0)
+        files.parentSelected = filesFind(&files.siblings, filesBasename(files.directory), SIZE_MAX);
+    files.dirty = 1;
+}
+
+static int filesChangeDirectory(const char *path, const char *selection) {
+    char resolved[PATH_MAX];
+    if (!realpath(path,resolved)) return -1;
+    filesStamp stamp = filesStat(resolved);
+    filesList list;
+    if (filesReadList(resolved,&list)<0) return -1;
+    size_t selected=filesFind(&list,selection,0);
+    if (!strcmp(resolved, files.directory)) filesTransferMarks(&files.current, &list);
+    filesFreeList(&files.current);
+    files.current=list;
+    files.currentStamp=stamp;
+    files.currentError=0;
+    memcpy(files.directory,resolved,strlen(resolved)+1);
+    filesParent(files.parent,resolved);
+    if (strcmp(files.parent,resolved)) filesReloadParent(filesStat(files.parent));
+    else {
+        filesFreeList(&files.siblings);
+        files.parentSelected = SIZE_MAX;
+    }
+    files.selected=selected;
+    files.currentTop=0;
+    files.message[0]='\0';
+    filesSchedulePreview();
+    files.refreshAt = editorNowMs() + FILES_REFRESH_INTERVAL;
+    return 0;
+}
+
+static void filesReloadCurrent(filesStamp stamp) {
+    const filesEntry *previous = files.current.count ? &files.current.entries[files.selected] : NULL;
+    filesList list = {0};
+    files.currentStamp = stamp;
+    files.currentError = stamp.error;
+    if (!stamp.error && filesReadList(files.directory, &list) < 0) files.currentError = errno;
+    size_t selected = previous ? filesFind(&list, previous->name, SIZE_MAX) : SIZE_MAX;
+    int keepPreview = previous && selected < list.count && list.entries[selected].directory == previous->directory;
+    if (selected < list.count) {
+        size_t offset = files.selected > files.currentTop ? files.selected - files.currentTop : 0;
+        files.currentTop = selected > offset ? selected - offset : 0;
+    } else selected = files.selected < list.count ? files.selected : list.count ? list.count - 1 : 0;
+    filesTransferMarks(&files.current, &list);
+    filesFreeList(&files.current);
+    files.current = list;
+    files.selected = selected;
+    if (!keepPreview) filesSchedulePreview();
+    files.dirty = 1;
+}
+
+/* Compare directory metadata before reading a listing. An idle browser only
+   stats the displayed paths, without scanning, sorting or repainting them. */
+static void filesCheckForChanges(void) {
+    int64_t now = editorNowMs();
+    if (now < files.refreshAt) return;
+    files.refreshAt = now + FILES_REFRESH_INTERVAL;
+
+    filesStamp current = filesStat(files.directory);
+    if (filesStampChanged(&files.currentStamp, &current)) filesReloadCurrent(current);
+
+    if (strcmp(files.parent, files.directory)) {
+        filesStamp parent = filesStat(files.parent);
+        if (filesStampChanged(&files.parentStamp, &parent)) filesReloadParent(parent);
+    }
+
+    if (files.previewTracked && files.current.count) {
+        char path[PATH_MAX];
+        if (filesJoin(path, files.directory, files.current.entries[files.selected].name)) {
+            filesStamp preview = filesStat(path);
+            if (filesStampChanged(&files.previewStamp, &preview)) filesSchedulePreview();
+        }
+    }
+}
+
+static int filesRenameNoReplace(const char *from, const char *to) {
+#if defined(__APPLE__)
+    return renameatx_np(AT_FDCWD, from, AT_FDCWD, to, RENAME_EXCL);
+#elif defined(__linux__) && defined(SYS_renameat2)
+    enum { renameNoReplace = 1 }; /* RENAME_NOREPLACE in the Linux syscall ABI. */
+    return (int)syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, renameNoReplace);
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+static editorConfig *filesBufferForRename(const char *path, int link) {
+    char resolved[PATH_MAX];
+    if (!realpath(path, resolved)) return NULL;
+    size_t index = editorBufferAtPath(resolved);
+    if (index == bufferCount) return NULL;
+    editorConfig *buffer = buffers[index];
+    if (link) {
+        char *opened = editorPathWithResolvedParent(buffer->filename);
+        int matches = opened && !strcmp(path, opened);
+        free(opened);
+        if (!matches) return NULL;
+    }
+    return buffer;
+}
+
+static void filesUpdateRenamedBuffer(editorConfig *buffer, char *filename, char *canonical,
+                                     const struct stat *before) {
+    editorConfig *saved = activeBuffer;
+    activeBuffer = buffer;
+    free(E.filename);
+    free(E.canonicalPath);
+    E.filename = filename;
+    E.canonicalPath = canonical;
+
+    /* Rename may change ctime. Keep conflict checks and the paged HEX backing
+       aligned with the same inode without accepting an external content edit. */
+    struct stat after;
+    if (E.snapshotValid && editorSameFile(&E.fileSnapshot, before) &&
+        stat(filename, &after) == 0 && editorSameFileContents(before, &after)) {
+        E.fileSnapshot = after;
+        if (E.hexPaged && editorSameFile(&E.hexPaged->snapshot, before)) E.hexPaged->snapshot = after;
+        E.externalNotice = EXTERNAL_NONE;
+    }
+
+    if (!E.hexView && E.syntaxLanguage != editorSyntaxLanguageForFilename(filename)) {
+        editorMarkdownFoldInvalidate();
+        E.mdOutlineFocus = 0;
+        editorFreeHtmlPreview();
+        editorFreeSyntax();
+        editorInitTreeSitter();
+        E.syntaxDirty = 1;
+    }
+    free(E.fileImage);
+    E.fileImage = NULL;
+    E.fileImageChecked = 0;
+    E.fileImageInfoDirty = E.hexChanged = 1;
+#if NERD_FILE_ICONS
+    E.fileIcon = NULL;
+#endif
+    activeBuffer = saved;
+    tabDirty = fileWatchDirty = 1;
+    screenChanged = 1;
+}
+
+static int filesRenamePath(const char *from, const char *to, const struct stat *expected) {
+    struct stat before;
+    if (lstat(from, &before) < 0) return -1;
+    if (!editorSameFile(expected, &before)) { errno = ESTALE; return -1; }
+    if (S_ISDIR(before.st_mode)) { errno = EISDIR; return -1; }
+    int link = S_ISLNK(before.st_mode);
+    editorConfig *buffer = filesBufferForRename(from, link);
+    char *filename = NULL, *canonical = NULL;
+    if (buffer) {
+        if (link && stat(from, &before) < 0) return -1;
+        filename = strdup(to);
+        canonical = strdup(link ? buffer->canonicalPath : to);
+        if (!filename || !canonical) {
+            free(filename);
+            free(canonical);
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    if (filesRenameNoReplace(from, to) < 0) {
+        int error = errno;
+        free(filename);
+        free(canonical);
+        errno = error;
+        return -1;
+    }
+    if (buffer) filesUpdateRenamedBuffer(buffer, filename, canonical, &before);
+    return 0;
+}
+
+static void editorOpenFiles(void) {
+    char root[PATH_MAX];
+    const char *path=E.canonicalPath, *selection=NULL;
+    if (path && path[0]=='/' && strlen(path)<PATH_MAX) {
+        filesParent(root,path);
+        selection=filesBasename(path);
+    } else if (!getcwd(root,sizeof(root))) {
+        editorSetStatusMessage(" Files: %s",strerror(errno));
+        return;
+    }
+    if (filesChangeDirectory(root,selection)<0) {
+        editorSetStatusMessage(" Files: %s",strerror(errno));
+        return;
+    }
+    mouseHeld=0;
+    editorKeyReset(activeBuffer);
+    editorTextSearchCancel();
+    editorHexSearchCancel();
+    files.active=files.dirty=1;
+    screenChanged=1;
+}
+
+static void editorCloseFiles(void) {
+    filesResetPreview();
+    filesFreeList(&files.current);
+    filesFreeList(&files.siblings);
+    for (size_t i=0;i<FILES_MAX_HEIGHT;i++) free(files.lines[i].b);
+    free(files.frame.b);
+    memset(&files,0,sizeof(files));
+    screenChanged=1;
+}
+
+static filesLayout filesWindow(void) {
+    int width=G.screencols>=56?G.screencols*9/10:G.screencols-2;
+    if (width>136) width=136;
+    int height=G.terminalrows*4/5;
+    if (height>FILES_MAX_HEIGHT) height=FILES_MAX_HEIGHT;
+    if (width<38 || height<8) return (filesLayout){0};
+    int parent=width/5, current=width*3/10;
+    return (filesLayout){.x=(G.screencols-width)/2+1,.y=(G.terminalrows-height)/2+1,
+        .width=width,.height=height,.parent=parent,.current=current,
+        .preview=width-parent-current-4,.rows=height-5};
+}
+
+static abuf *filesLine(void) {
+    return files.textRows<FILES_MAX_HEIGHT?&files.lines[files.textRows++]:NULL;
+}
+
+static void filesPreviewMessage(const char *message, int width) {
+    abuf *line=filesLine();
+    if (line) {
+        abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+        editorDrawLabel(line,message,width);
+    }
+}
+
+static int filesReadSample(const char *path, char *data, size_t *length, struct stat *statbuf) {
+    int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+    if (fd<0) return -1;
+    int error=0;
+    size_t used=0;
+    if (fstat(fd,statbuf)<0) error=errno;
+    else if (!S_ISREG(statbuf->st_mode)) error=ENOTSUP;
+    while (!error && used<FILES_PREVIEW_BYTES) {
+        ssize_t n=read(fd,data+used,FILES_PREVIEW_BYTES-used);
+        if (n<0 && errno==EINTR) continue;
+        if (n<0) error=errno;
+        if (n<=0) break;
+        used+=(size_t)n;
+    }
+    close(fd);
+    *length=used;
+    if (!error) return 0;
+    errno=error;
+    return -1;
+}
+
+static void filesPreviewBytes(const unsigned char *data, size_t size, int width, int lines) {
+    filesPreviewMessage("Binary file",width);
+    int columns=(width-8)/3;
+    if (columns<1) return;
+    for (size_t at=0;at<size && files.textRows<lines;) {
+        abuf *line=filesLine();
+        if (!line) break;
+        char out[24];
+        int n=snprintf(out,sizeof(out),"%04zX  ",at);
+        abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+        abAppend(line,out,(size_t)n);
+        abAppend(line,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
+        for (int x=0;x<columns && at<size;x++,at++) {
+            n=snprintf(out,sizeof(out),"%02X ",(unsigned)data[at]);
+            abAppend(line,out,(size_t)n);
+        }
+    }
+}
+
+/* Render a bounded sample as a temporary buffer. The selected file is only
+   added to the real tab list when it is opened. */
+static void filesPreviewText(const char *path, char *data, size_t length, int width, int lines) {
+    editorConfig preview={0}, *saved=activeBuffer;
+    int scrollRows=G.screenrows, columns=G.screencols, savedGraphics=kittyGraphics, savedScreen=screenChanged;
+    activeBuffer=&preview;
+    initEditor();
+    E.filename=strdup(path);
+    E.canonicalPath=strdup(path);
+    E.loadingRows=1;
+    for (size_t start=0;start<length;) {
+        const char *newline=memchr(data+start,'\n',length-start);
+        size_t next=newline?(size_t)(newline-data)+1:length;
+        size_t end=newline?next-1:next;
+        if (end>start && data[end-1]=='\r') end--;
+        editorInsertRow(E.numrows,data+start,end-start);
+        start=next;
+    }
+    E.loadingRows=0;
+    if (E.filename) editorInitTreeSitter();
+    E.mdOutline=0;
+    E.mdWrap=!files.source && E.syntaxLanguage==SYNTAX_MARKDOWN;
+    E.mdSourceView=files.source;
+    E.cy=E.numrows;
+    kittyGraphics=0;
+    G.screenrows=lines;
+    G.screencols=width+editorGutterWidth();
+    editorUpdateSyntax();
+    if (!E.syntaxTree && E.syntaxResumeAt && (E.syntaxLanguage==SYNTAX_MARKDOWN || E.syntaxLanguage==SYNTAX_HTML)) {
+        E.syntaxResumeAt=editorNowMs();
+        editorUpdateSyntax();
+    }
+
+    if (!files.source && E.syntaxLanguage==SYNTAX_HTML && E.syntaxTree) {
+        editorBuildHtmlLayout(width,lines,30);
+        for (size_t i=0;i<E.htmlPreview->count && files.textRows<lines;i++) {
+            const abuf *paint=&E.htmlPreview->lines[i].paint;
+            abuf *line=filesLine();
+            abAppend(line,paint->b,paint->len);
+        }
+        if (!files.textRows) filesPreviewMessage("No visible content",width);
+    } else if (E.mdWrap && E.syntaxTree) {
+        mdScreenLine segment=editorWrapSegment(0,0);
+        while (segment.y<E.numrows && files.textRows<lines) {
+            abuf *line=filesLine();
+            erow *row=&E.row[segment.y];
+            if (segment.table) editorDrawWrappedTableRow(line,row,editorWrappedTable(segment.y),segment.left,0);
+            else {
+                E.coloff=segment.wrapped?segment.left:0;
+                editorDrawSpaces(line,segment.indent);
+                mdDrawColumns=segment.wrapped?segment.end-segment.left:width-segment.indent;
+                if (mdDrawColumns>0) editorDrawRow(line,row,0);
+            }
+            segment=editorWrapNextLine(segment);
+        }
+    } else {
+        mdDrawColumns=width;
+        for (int y=0;y<E.numrows && files.textRows<lines;y++) editorDrawRow(filesLine(),&E.row[y],0);
+    }
+    if (!files.textRows) filesPreviewMessage("Empty file",width);
+    mdDrawColumns=0;
+    editorFreeBuffer();
+    activeBuffer=saved;
+    G.screenrows=scrollRows; G.screencols=columns; kittyGraphics=savedGraphics; screenChanged=savedScreen;
+}
+
+static void filesDrawEntryLabel(abuf *ab, filesEntry *entry, int width, int selected, const char *fileColor) {
+#if NERD_FILE_ICONS
+    static const struct fileIcon folder = {"", "\uF07B", MOCHA_BLUE};
+    static const struct fileIcon openFolder = {"", "\uF07C", MOCHA_SKY};
+    const int iconColumns = NERD_FILE_ICON_WIDTH + 1;
+    if (width >= iconColumns + 3) {
+        const struct fileIcon *icon;
+        if (entry->directory) icon = selected ? &openFolder : &folder;
+        else {
+            if (!entry->icon) entry->icon = editorFileIcon(entry->name);
+            icon = entry->icon;
+        }
+        abAppend(ab, icon->color, strlen(icon->color));
+        abAppend(ab, icon->glyph, strlen(icon->glyph));
+        abAppend(ab, " ", 1);
+        width -= iconColumns;
+    }
+#endif
+    const char *color = entry->directory ? (selected ? MOCHA_SKY : MOCHA_BLUE) : fileColor;
+    abAppend(ab, color, strlen(color));
+    if (entry->directory) width--;
+    if (width >= 2 && editorLabelWidth(entry->name, width) > width) {
+        editorDrawLabel(ab, entry->name, width - 1);
+        editorMarkdownGlyph(ab, "…", "~");
+    } else editorDrawLabel(ab, entry->name, width);
+    if (entry->directory) abAppend(ab, "/", 1);
+}
+
+static void filesBuildPreview(int width, int lines) {
+    filesResetPreview();
+    files.previewAt=0;
+    files.previewWidth=width;
+    files.previewHeight=lines;
+    files.graphics=kittyGraphics;
+    if (!files.current.count) return;
+    const filesEntry *entry=&files.current.entries[files.selected];
+    char path[PATH_MAX], resolved[PATH_MAX];
+    if (!filesJoin(path,files.directory,entry->name)) {
+        filesPreviewMessage("Path is too long",width);
+        return;
+    }
+    files.previewStamp = filesStat(path);
+    files.previewTracked = 1;
+    if (!realpath(path,resolved)) {
+        filesPreviewMessage("Unable to resolve this path",width);
+        return;
+    }
+    if (entry->directory) {
+        filesList list;
+        if (filesReadList(resolved,&list)<0) { filesPreviewMessage(strerror(errno),width); return; }
+        for (size_t i=0;i<list.count && files.textRows<lines;i++)
+            filesDrawEntryLabel(filesLine(), &list.entries[i], width, 0, MOCHA_TEXT);
+        if (!list.count) filesPreviewMessage("Empty directory",width);
+        filesFreeList(&list);
+        return;
+    }
+    char data[FILES_PREVIEW_BYTES];
+    size_t length;
+    struct stat st;
+    if (filesReadSample(resolved,data,&length,&st)<0) {
+        filesPreviewMessage(errno==ENOTSUP?"Only regular files can be previewed":strerror(errno),width);
+        return;
+    }
+    int png=length>=8 && !memcmp(data,"\x89PNG\r\n\x1a\n",8);
+    int jpeg=length>=3 && (unsigned char)data[0]==255 && (unsigned char)data[1]==216 && (unsigned char)data[2]==255;
+    if ((png || jpeg) && !files.source) {
+        files.image=editorLoadImagePath(resolved,NULL);
+        if (!files.image) { filesPreviewMessage("Image preview unavailable",width); return; }
+        if (!kittyGraphics) {
+            char summary[64];
+            snprintf(summary,sizeof(summary),"%s  %u x %u px",png?"PNG":"JPEG",
+                files.image->metadata.width,files.image->metadata.height);
+            filesPreviewMessage(summary,width);
+            filesPreviewMessage("Terminal graphics unavailable",width);
+        }
+        return;
+    }
+    if (length==sizeof(data) && (uintmax_t)st.st_size>length) {
+        size_t cut=length;
+        while (cut && data[cut-1]!='\n') cut--;
+        if (cut) length=cut;
+        else {
+            size_t last=length-1;
+            while (last && ((unsigned char)data[last]&0xc0u)==0x80u) last--;
+            int bytes=utf8LeadLength((unsigned char)data[last]);
+            if (bytes>0 && last+(size_t)bytes>length) length=last;
+        }
+    }
+    size_t nonPrintable,multibyte;
+    if (!bufferScanValidText(data,length,1,&nonPrintable,&multibyte))
+        filesPreviewBytes((const unsigned char *)data,length,width,lines);
+    else filesPreviewText(resolved,data,length,width,lines);
+}
+
+static int filesCurrentColumn(filesLayout view) { return view.x+view.parent+2; }
+static int filesPreviewColumn(filesLayout view) { return filesCurrentColumn(view)+view.current+1; }
+
+static size_t filesFirst(const filesList *list, size_t selected, int rows, size_t top) {
+    if (selected==SIZE_MAX || !list->count) return 0;
+    size_t available=(size_t)rows;
+    if (selected<top) top=selected;
+    else if (selected-top>=available) top=selected-available+1;
+    size_t last=list->count>available?list->count-available:0;
+    return top<last?top:last;
+}
+
+static void filesPaintCell(abuf *ab, int row, int column, int width, const char *background) {
+    editorPosition(ab,row,column);
+    abAppend(ab,background,strlen(background));
+    editorDrawSpaces(ab,width);
+    editorPosition(ab,row,column);
+}
+
+static void filesPaintEntry(abuf *ab, int row, int x, int width, filesList *list,
+                            size_t index, size_t selected, int current) {
+    int active=index==selected;
+    int marked=index<list->count && list->entries[index].marked;
+    const char *background=active?(current?MOCHA_OUTLINE_CURRENT_BG:MOCHA_OUTLINE_HEAD_BG):
+        marked?MOCHA_OUTLINE_HEAD_BG:current?MOCHA_BASE_BG:MOCHA_MANTLE_BG;
+    filesPaintCell(ab,row,x,width,background);
+    if (index>=list->count) return;
+    if (marked) {
+        abAppend(ab, MOCHA_YELLOW, sizeof(MOCHA_YELLOW)-1);
+        editorMarkdownGlyph(ab, "✓", "*");
+    } else if (active && current) {
+        abAppend(ab, MOCHA_TEAL, sizeof(MOCHA_TEAL)-1);
+        editorMarkdownGlyph(ab, "▎", ">");
+    } else abAppend(ab," ",1);
+    filesDrawEntryLabel(ab, &list->entries[index], width - 2, active,
+                        current || active ? MOCHA_TEXT : MOCHA_SUBTEXT);
+}
+
+static void filesBorder(abuf *ab, filesLayout view, int bottom) {
+    editorPosition(ab,bottom?view.y+view.height-1:view.y,view.x);
+    abAppend(ab,MOCHA_MANTLE_BG MOCHA_OUTLINE_EDGE,sizeof(MOCHA_MANTLE_BG MOCHA_OUTLINE_EDGE)-1);
+    editorMarkdownGlyph(ab,bottom?"╰":"╭","+");
+    for (int i=0;i<view.width-2;i++) editorMarkdownGlyph(ab,"─","-");
+    editorMarkdownGlyph(ab,bottom?"╯":"╮","+");
+}
+
+static void filesDivider(abuf *ab, int y, int x) {
+    editorPosition(ab,y,x);
+    abAppend(ab,MOCHA_MANTLE_BG MOCHA_OUTLINE_EDGE,sizeof(MOCHA_MANTLE_BG MOCHA_OUTLINE_EDGE)-1);
+    editorMarkdownGlyph(ab,"│","|");
+}
+
+static void filesPaintImage(abuf *ab, filesLayout view) {
+    markdownImage *image=files.image;
+    if (!kittyGraphics || !image || image->failed) return;
+    int width=view.preview-2, rows=view.rows-1;
+    if (!files.imageId) {
+        size_t length;
+        unsigned char *data=editorImagePayload(image,&length);
+        if (!data) {
+            image->failed=1;
+            editorPosition(ab,view.y+3,filesPreviewColumn(view)+1);
+            editorDrawLabel(ab,"Image preview unavailable",width);
+            return;
+        }
+        if (++kittyNextImageId==0) ++kittyNextImageId;
+        files.imageId=kittyNextImageId;
+        editorSendImage(ab,files.imageId,image,data,length);
+        free(data);
+    }
+    int columns;
+    int height=editorFitImage(image,width,rows,&columns);
+    kittyPlacement placement={.id=files.imageId,.screenRow=view.y+1+(rows-height)/2,
+        .column=filesPreviewColumn(view)+1+(width-columns)/2,.columns=columns,.rows=height,
+        .sourceWidth=image->width,.sourceHeight=image->height};
+    editorPlaceImage(ab,&placement);
+    char summary[80];
+    snprintf(summary,sizeof(summary),"%s  %u x %u px",image->format==100?"PNG":"JPEG",
+        image->metadata.width,image->metadata.height);
+    editorPosition(ab,view.y+3+rows,filesPreviewColumn(view)+1);
+    abAppend(ab,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+    editorDrawLabel(ab,summary,width);
+}
+
+static int filesDrawFooter(abuf *ab, filesLayout view) {
+    int row = view.y + view.height - 2, column = view.x + 1, width = view.width - 2;
+    filesPaintCell(ab, row, column, width, MOCHA_OUTLINE_HEAD_BG);
+    if (files.prompt == FILES_BROWSE) {
+        char help[176], position[48];
+        if (files.current.marked) snprintf(position, sizeof(position), " %zu marked", files.current.marked);
+        else snprintf(position, sizeof(position), " %zu/%zu%s",
+            files.current.count ? files.selected + 1 : 0, files.current.count, files.current.limited ? "+" : "");
+        snprintf(help, sizeof(help), "%s  Space Mark   d Delete   u Undo   Enter Open   r Rename   a New   . Hidden   s Source   Esc",
+            position);
+        abAppend(ab, MOCHA_SUBTEXT, sizeof(MOCHA_SUBTEXT) - 1);
+        const char *text = width >= 55 ? help : " Space Mark  d Delete  u Undo  Esc";
+        editorDrawLabel(ab, *files.message ? files.message : text, width);
+        return 0;
+    }
+
+    const char *label = files.prompt == FILES_RENAME ? " Rename: " : " New file: ";
+    const char *hint = *files.message ? files.message : width >= 55 ? " Enter Confirm  Esc Cancel " : " Esc Cancel ";
+    int labelWidth = (int)strlen(label);
+    int hintWidth = editorLabelWidth(hint, width / 2);
+    if (hintWidth > width / 2) hintWidth = width / 2;
+    int nameWidth = width - labelWidth - hintWidth - 1;
+    int start = 0, caret = editorLabelWidth(files.name, nameWidth);
+    if (files.nameCursor != files.nameLen || caret >= nameWidth) {
+        caret = 0;
+        for (int at = 0; at < files.nameCursor;) {
+            int cells, cp;
+            at += utf8Unit(files.name + at, files.nameCursor - at, caret, &cells, &cp);
+            caret += cells;
+        }
+        int skipped = 0;
+        while (caret - skipped >= nameWidth) {
+            int cells, cp;
+            start += utf8Unit(files.name + start, files.nameCursor - start, skipped, &cells, &cp);
+            skipped += cells;
+        }
+        caret -= skipped;
+    }
+    abAppend(ab, MOCHA_TEAL, sizeof(MOCHA_TEAL) - 1);
+    abAppend(ab, label, (size_t)labelWidth);
+    abAppend(ab, MOCHA_TEXT, sizeof(MOCHA_TEXT) - 1);
+    editorDrawLabelBytes(ab, files.name + start, files.nameLen - start, nameWidth);
+    editorPosition(ab, row, column + width - hintWidth);
+    const char *color = *files.message ? MOCHA_PEACH : MOCHA_SUBTEXT;
+    abAppend(ab, color, strlen(color));
+    editorDrawLabel(ab, hint, hintWidth);
+    return column + labelWidth + caret;
+}
+
+static void editorDrawFiles(void) {
+    filesLayout view=filesWindow();
+    abuf *ab=&files.frame;
+    if (!view.width) {
+        files.previewAt=0;
+        files.previewWidth=files.previewHeight=0;
+        if (!files.dirty || !G.terminalrows || !G.screencols) return;
+        files.dirty=0;
+        ab->len=0;
+        abAppend(ab,"\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE,
+            sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE)-1);
+        editorPosition(ab,(G.terminalrows+1)/2,1);
+        editorDrawLabel(ab,files.prompt ? " Files needs a larger window (Esc cancels)" :
+            " Files needs a larger window (Esc closes)",G.screencols);
+        abAppend(ab,"\x1b[?2026l",8);
+        writeAll(ab->b,ab->len);
+        return;
+    }
+    if (files.previewWidth!=view.preview-2 || files.previewHeight!=view.rows || files.graphics!=kittyGraphics) {
+        files.previewWidth=view.preview-2;
+        files.previewHeight=view.rows;
+        files.graphics=kittyGraphics;
+        filesSchedulePreview();
+    }
+    if (files.previewAt && editorNowMs()>=files.previewAt) {
+        filesBuildPreview(view.preview-2,view.rows);
+        files.dirty=1;
+    }
+    if (!files.dirty) return;
+    files.dirty=0;
+    files.currentTop=filesFirst(&files.current,files.selected,view.rows,files.currentTop);
+    size_t parentTop=filesFirst(&files.siblings,files.parentSelected,view.rows,0);
+    int middle=filesCurrentColumn(view), right=filesPreviewColumn(view);
+    ab->len=0;
+    abAppend(ab,"\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE,
+        sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE)-1);
+    filesBorder(ab,view,0);
+    for (int y=view.y+1;y<view.y+view.height-1;y++) {
+        filesDivider(ab,y,view.x);
+        filesDivider(ab,y,view.x+view.width-1);
+    }
+    int y=view.y+1;
+    filesPaintCell(ab,y,view.x+1,view.width-2,MOCHA_OUTLINE_HEAD_BG);
+    abAppend(ab,MOCHA_LAVENDER " Files  " MOCHA_TEXT,sizeof(MOCHA_LAVENDER " Files  " MOCHA_TEXT)-1);
+    editorDrawLabel(ab,files.directory,view.width-11);
+    y++;
+    filesPaintCell(ab,y,view.x+1,view.parent,MOCHA_OUTLINE_HEAD_BG);
+    abAppend(ab,MOCHA_SUBTEXT " Parent",sizeof(MOCHA_SUBTEXT " Parent")-1);
+    filesPaintCell(ab,y,middle,view.current,MOCHA_OUTLINE_HEAD_BG);
+    abAppend(ab,MOCHA_SUBTEXT " Directory",sizeof(MOCHA_SUBTEXT " Directory")-1);
+    filesPaintCell(ab,y,right,view.preview,MOCHA_OUTLINE_HEAD_BG);
+    abAppend(ab,MOCHA_SUBTEXT " ",sizeof(MOCHA_SUBTEXT " ")-1);
+    editorDrawLabel(ab,files.source?"Preview (source)":"Preview",view.preview-2);
+    for (int i=0;i<view.rows;i++) {
+        int row=y+i+1;
+        filesPaintEntry(ab,row,view.x+1,view.parent,&files.siblings,parentTop+(size_t)i,files.parentSelected,0);
+        filesPaintEntry(ab,row,middle,view.current,&files.current,files.currentTop+(size_t)i,files.selected,1);
+        filesPaintCell(ab,row,right,view.preview,MOCHA_MANTLE_BG);
+        editorPosition(ab,row,right+1);
+        abAppend(ab,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
+        if (i<files.textRows) abAppend(ab,files.lines[i].b,files.lines[i].len);
+        else if (!i && files.previewAt) {
+            abAppend(ab,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+            editorDrawLabel(ab,"Loading preview…",view.preview-2);
+        } else if (!i && !files.current.count)
+            editorDrawLabel(ab,files.currentError ? strerror(files.currentError) : "Empty directory",view.preview-2);
+        else if (!i && files.image && files.image->failed)
+            editorDrawLabel(ab,"Image preview unavailable",view.preview-2);
+    }
+    for (int i=0;i<=view.rows;i++) {
+        filesDivider(ab,y+i,middle-1);
+        filesDivider(ab,y+i,right-1);
+    }
+    int caret = filesDrawFooter(ab, view);
+    filesBorder(ab,view,1);
+    filesPaintImage(ab,view);
+    if (caret) {
+        editorPosition(ab, view.y + view.height - 2, caret);
+        abAppend(ab, "\x1b[6 q\x1b[?25h", sizeof("\x1b[6 q\x1b[?25h") - 1);
+    }
+    abAppend(ab,MOCHA_EDITOR_STYLE "\x1b[?2026l",sizeof(MOCHA_EDITOR_STYLE "\x1b[?2026l")-1);
+    writeAll(ab->b,ab->len);
+}
+
+static void filesSelect(size_t selected) {
+    if (selected>=files.current.count || selected==files.selected) return;
+    files.selected=selected;
+    files.message[0]='\0';
+    filesSchedulePreview();
+}
+
+static void filesOpenSelection(int directoryOnly) {
+    if (!files.current.count) return;
+    const filesEntry *entry=&files.current.entries[files.selected];
+    char path[PATH_MAX];
+    if (!filesJoin(path,files.directory,entry->name)) {
+        snprintf(files.message,sizeof(files.message)," Path is too long");
+    } else if (entry->directory) {
+        if (filesChangeDirectory(path,NULL)==0) return;
+        snprintf(files.message,sizeof(files.message)," %s",strerror(errno));
+    } else if (!directoryOnly) {
+        if (editorEditExistingPath(path)==0) { editorCloseFiles(); return; }
+        snprintf(files.message,sizeof(files.message)," %.150s",E.statusmsg);
+    }
+    files.dirty=1;
+}
+
+static void filesGoUp(void) {
+    if (!strcmp(files.directory,files.parent)) return;
+    if (filesChangeDirectory(files.parent,filesBasename(files.directory))==0) return;
+    snprintf(files.message,sizeof(files.message)," %s",strerror(errno));
+    files.dirty=1;
+}
+
+static void filesMove(int amount) {
+    if (!files.current.count) return;
+    filesSelect((size_t)terminalClamp((int)files.selected+amount,0,(int)files.current.count-1));
+}
+
+static int filesPathOpen(const char *path, const struct stat *entry) {
+    if (editorBufferAtPath(path) < bufferCount) return 1;
+    char resolved[PATH_MAX];
+    if (realpath(path, resolved) && editorBufferAtPath(resolved) < bufferCount) return 1;
+    for (size_t i = 0; i < bufferCount; i++) {
+        editorConfig *buffer = buffers[i];
+        if (buffer->snapshotValid && filesSameIdentity(entry, &buffer->fileSnapshot)) return 1;
+        struct stat opened;
+        if (S_ISLNK(entry->st_mode) && lstat(buffer->filename, &opened) == 0 &&
+            filesSameIdentity(entry, &opened)) return 1;
+    }
+    return 0;
+}
+
+static int filesCheckDelete(const char *path, const struct stat *expected, struct stat *entry) {
+    if (lstat(path, entry) < 0) return -1;
+    if (!S_ISREG(entry->st_mode) && !S_ISLNK(entry->st_mode)) { errno = ENOTSUP; return -1; }
+    if (filesPathOpen(path, entry)) { errno = EBUSY; return -1; }
+    if (expected && !editorSameFile(expected, entry)) { errno = ESTALE; return -1; }
+    return 0;
+}
+
+static const char *filesOperationError(int error) {
+    if (error == EEXIST) return "Name already exists";
+    if (error == EBUSY) return "File is open in a buffer";
+    if (error == ESTALE) return "File changed since selection";
+    return strerror(error);
+}
+
+static void filesToggleMark(void) {
+    if (!files.current.count) return;
+    filesEntry *entry = &files.current.entries[files.selected];
+    files.message[0] = '\0';
+    files.dirty = 1;
+    if (entry->marked) {
+        free(entry->marked);
+        entry->marked = NULL;
+        files.current.marked--;
+        return;
+    }
+    if (entry->directory) {
+        snprintf(files.message, sizeof(files.message), " Select a file to mark");
+        return;
+    }
+    char path[PATH_MAX];
+    struct stat snapshot;
+    if (!filesJoin(path, files.directory, entry->name)) {
+        snprintf(files.message, sizeof(files.message), " Path is too long");
+        return;
+    }
+    if (lstat(path, &snapshot) < 0) {
+        snprintf(files.message, sizeof(files.message), " %s", strerror(errno));
+        return;
+    }
+    if (!S_ISREG(snapshot.st_mode) && !S_ISLNK(snapshot.st_mode)) {
+        snprintf(files.message, sizeof(files.message), " Select a regular file or link");
+        return;
+    }
+    entry->marked = xmalloc(sizeof(*entry->marked));
+    *entry->marked = snapshot;
+    files.current.marked++;
+}
+
+static int filesPrepareDelete(filesUndoAction *action) {
+    size_t index = 0;
+    for (size_t i = 0; i < files.current.count; i++) {
+        const filesEntry *entry = &files.current.entries[i];
+        if (files.current.marked ? !entry->marked : i != files.selected) continue;
+        char path[PATH_MAX];
+        int error = 0;
+        filesUndoEntry *step = &action->entries[index++];
+        if (entry->directory) error = ENOTSUP;
+        else if (!filesJoin(path, files.directory, entry->name)) error = ENAMETOOLONG;
+        else if (filesCheckDelete(path, entry->marked, &step->snapshot) < 0) error = errno;
+        if (error) {
+            snprintf(files.message, sizeof(files.message), " %s: %s",
+                error == ENOTSUP ? "Select a regular file or link" : filesOperationError(error), entry->name);
+            return -1;
+        }
+        step->original = filesCopyPath(path);
+    }
+    return 0;
+}
+
+/* Move the whole selection aside on the same filesystem. Keep any entries
+   that cannot be rolled back in the undo history so their contents survive. */
+static int filesStageDeletion(filesUndoAction *action) {
+    char trash[PATH_MAX];
+    if (!filesJoin(trash, files.directory, ".skyvim-trash-XXXXXX")) { errno = ENAMETOOLONG; return -1; }
+    if (!mkdtemp(trash)) return -1;
+    action->trash = filesCopyPath(trash);
+    for (size_t i = 0; i < action->count; i++) {
+        filesUndoEntry *step = &action->entries[i];
+        char path[PATH_MAX];
+        if (!filesJoin(path, trash, filesBasename(step->original))) { errno = ENAMETOOLONG; return -1; }
+        step->current = filesCopyPath(path);
+    }
+
+    size_t moved = 0;
+    for (; moved < action->count; moved++) {
+        filesUndoEntry *step = &action->entries[moved];
+        struct stat current;
+        if (filesCheckDelete(step->original, NULL, &current) < 0) break;
+        if (!editorSameFileContents(&step->snapshot, &current)) { errno = ESTALE; break; }
+        if (filesRenameNoReplace(step->original, step->current) < 0) break;
+        step->pending = 1;
+    }
+    if (moved == action->count) return 0;
+
+    int error = errno;
+    int recoveryPending = 0;
+    while (moved) {
+        filesUndoEntry *step = &action->entries[--moved];
+        if (filesRenameNoReplace(step->current, step->original) == 0) step->pending = 0;
+        else recoveryPending = 1;
+    }
+    errno = error;
+    return recoveryPending ? 1 : -1;
+}
+
+static void filesDeleteSelection(void) {
+    if (!files.current.count) return;
+    files.dirty = 1;
+    size_t count = files.current.marked ? files.current.marked : 1;
+    filesUndoAction *action = filesNewUndo(FILES_UNDO_DELETE, count);
+    if (filesPrepareDelete(action) < 0) { filesFreeUndo(action); return; }
+    int result = filesStageDeletion(action);
+    if (result < 0) {
+        snprintf(files.message, sizeof(files.message), " Delete failed: %s", filesOperationError(errno));
+        filesFreeUndo(action);
+    } else {
+        filesPushUndo(action);
+        if (result) snprintf(files.message, sizeof(files.message), " Delete incomplete. Press u to restore the remaining files");
+        else snprintf(files.message, sizeof(files.message), " Deleted %zu file%s. Press u to restore", count, count == 1 ? "" : "s");
+    }
+    filesReloadCurrent(filesStat(files.directory));
+}
+
+static int filesValidateUndo(const filesUndoEntry *step, struct stat *current) {
+    if (lstat(step->current, current) < 0) return -1;
+    if (!filesSameIdentity(&step->snapshot, current)) { errno = ESTALE; return -1; }
+    if (step->original && editorBufferAtPath(step->original) < bufferCount) { errno = EBUSY; return -1; }
+    return 0;
+}
+
+static int filesUndoDelete(filesUndoAction *action) {
+    /* An occupied destination rejects the batch before any file is restored. */
+    for (size_t i = 0; i < action->count; i++) {
+        filesUndoEntry *step = &action->entries[i];
+        if (!step->pending) continue;
+        struct stat current;
+        if (filesValidateUndo(step, &current) < 0) return -1;
+        if (lstat(step->original, &current) == 0) { errno = EEXIST; return -1; }
+        if (errno != ENOENT) return -1;
+    }
+    for (size_t i = 0; i < action->count; i++) {
+        filesUndoEntry *step = &action->entries[i];
+        if (!step->pending) continue;
+        struct stat current;
+        if (filesValidateUndo(step, &current) < 0 ||
+            filesRenamePath(step->current, step->original, &current) < 0) return -1;
+        step->pending = 0;
+    }
+    return 0;
+}
+
+static int filesUndoSingle(filesUndoAction *action) {
+    filesUndoEntry *step = &action->entries[0];
+    struct stat current;
+    if (filesValidateUndo(step, &current) < 0) return -1;
+    if (action->kind == FILES_UNDO_RENAME) return filesRenamePath(step->current, step->original, &current);
+    if (current.st_size != 0) { errno = ENOTEMPTY; return -1; }
+    if (filesPathOpen(step->current, &current)) { errno = EBUSY; return -1; }
+    return unlink(step->current);
+}
+
+static void filesUndoLast(void) {
+    files.dirty = 1;
+    filesUndoAction *action = filesHistory;
+    if (!action) { snprintf(files.message, sizeof(files.message), " No file operation to undo"); return; }
+    int result = action->kind == FILES_UNDO_DELETE ? filesUndoDelete(action) : filesUndoSingle(action);
+    if (result < 0) {
+        snprintf(files.message, sizeof(files.message), " Undo failed: %s",
+            errno == ENOTEMPTY ? "Created file now contains data" : filesOperationError(errno));
+        filesReloadCurrent(filesStat(files.directory));
+        return;
+    }
+
+    const char *restored = action->entries[0].original;
+    if (restored && *filesBasename(restored) == '.') {
+        char parent[PATH_MAX];
+        filesParent(parent, restored);
+        if (!strcmp(parent, files.directory)) files.hidden = 1;
+    }
+    filesHistory = action->previous;
+    filesFreeUndo(action);
+    filesReloadCurrent(filesStat(files.directory));
+    snprintf(files.message, sizeof(files.message), " File operation undone");
+}
+
+static void filesStartPrompt(enum filesPrompt prompt) {
+    files.message[0] = '\0';
+    files.dirty = 1;
+    files.name[0] = '\0';
+    if (prompt == FILES_RENAME) {
+        if (!files.current.count || files.current.entries[files.selected].directory) {
+            snprintf(files.message, sizeof(files.message), " Select a file to rename");
+            return;
+        }
+        const char *name = files.current.entries[files.selected].name;
+        if (strlen(name) >= sizeof(files.name)) {
+            snprintf(files.message, sizeof(files.message), " File name is too long");
+            return;
+        }
+        char path[PATH_MAX];
+        if (!filesJoin(path, files.directory, name)) {
+            snprintf(files.message, sizeof(files.message), " Path is too long");
+            return;
+        }
+        if (lstat(path, &files.renameSource) < 0) {
+            snprintf(files.message, sizeof(files.message), " %s", strerror(errno));
+            return;
+        }
+        strcpy(files.renameName, name);
+        strcpy(files.name, name);
+    }
+    files.prompt = prompt;
+    files.nameCursor = files.nameLen = (int)strlen(files.name);
+}
+
+static void filesConfirmPrompt(void) {
+    const char *name = files.name;
+    char path[PATH_MAX];
+    if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
+        snprintf(files.message, sizeof(files.message), " Enter a file name without /");
+        return;
+    }
+    if (!filesJoin(path, files.directory, name)) {
+        snprintf(files.message, sizeof(files.message), " Path is too long");
+        return;
+    }
+    if (files.prompt == FILES_RENAME && !strcmp(name, files.renameName)) {
+        files.prompt = FILES_BROWSE;
+        return;
+    }
+    if (editorBufferAtPath(path) < bufferCount) {
+        snprintf(files.message, sizeof(files.message), " Name is open in a buffer");
+        return;
+    }
+    enum filesUndoKind kind = files.prompt == FILES_RENAME ? FILES_UNDO_RENAME : FILES_UNDO_CREATE;
+    filesUndoAction *action = filesNewUndo(kind, 1);
+    filesUndoEntry *step = &action->entries[0];
+    step->current = filesCopyPath(path);
+    int error = 0, cleanupError = 0, trackError = 0;
+    if (files.prompt == FILES_RENAME) {
+        char from[PATH_MAX];
+        if (!filesJoin(from, files.directory, files.renameName)) error = ENAMETOOLONG;
+        else {
+            step->original = filesCopyPath(from);
+            step->snapshot = files.renameSource;
+            if (filesRenamePath(from, path, &step->snapshot) < 0) error = errno;
+        }
+    } else {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        if (fd < 0) error = errno;
+        else {
+            if (fstat(fd, &step->snapshot) < 0) trackError = errno;
+            if (close(fd) < 0) cleanupError = errno;
+        }
+    }
+    if (error) {
+        const char *message = error == ESTALE ? "File changed; reopen Rename" : filesOperationError(error);
+        snprintf(files.message, sizeof(files.message), " %s", message);
+        filesFreeUndo(action);
+        return;
+    }
+    if (trackError) filesFreeUndo(action);
+    else filesPushUndo(action);
+    const char *done = files.prompt == FILES_RENAME ? "Renamed" : "Created";
+    files.prompt = FILES_BROWSE;
+    if (*name == '.') files.hidden = 1;
+    if (filesChangeDirectory(files.directory, name) < 0)
+        snprintf(files.message, sizeof(files.message), " %s, refresh failed: %s", done, strerror(errno));
+    else if (trackError)
+        snprintf(files.message, sizeof(files.message), " %s, undo unavailable: %s", done, strerror(trackError));
+    else if (cleanupError)
+        snprintf(files.message, sizeof(files.message), " %s, close failed: %s", done, strerror(cleanupError));
+}
+
+static int filesNameNext(int from) {
+    int cells, cp;
+    return from + utf8Unit(files.name + from, files.nameLen - from, 0, &cells, &cp);
+}
+
+static int filesNamePrevious(int from) {
+    int previous = 0;
+    for (int at = 0; at < from; at = filesNameNext(at)) previous = at;
+    return previous;
+}
+
+static void filesEditName(int key) {
+    int at = files.nameCursor, end = at, length = 0;
+    char bytes[4];
+    if (files.pasting && (!editorIsTextKey(key) || key == '\t')) return;
+    files.dirty = 1;
+    if (key == '\r' || key == '\n') { filesConfirmPrompt(); return; }
+    files.message[0] = '\0';
+    switch (key) {
+        case '\x1b': files.prompt = FILES_BROWSE; return;
+        case KEY_HOME: files.nameCursor = 0; return;
+        case KEY_END: files.nameCursor = files.nameLen; return;
+        case ARROW_LEFT: files.nameCursor = filesNamePrevious(at); return;
+        case ARROW_RIGHT: files.nameCursor = filesNameNext(at); return;
+        case 21: at = 0; break; /* Ctrl+U clears to the start. */
+        case BACKSPACE: at = filesNamePrevious(at); break;
+        case DEL_KEY: end = filesNameNext(at); break;
+        default:
+            if (!editorIsTextKey(key) || key == '\t') return;
+            length = utf8Encode(key, bytes);
+            if (!length) return;
+            break;
+    }
+    int newLen = files.nameLen - (end - at) + length;
+    if (newLen >= (int)sizeof(files.name)) {
+        snprintf(files.message, sizeof(files.message), " File name is too long");
+        return;
+    }
+    memmove(files.name + at + length, files.name + end, (size_t)(files.nameLen - end + 1));
+    if (length) memcpy(files.name + at, bytes, (size_t)length);
+    files.nameLen = newLen;
+    files.nameCursor = at + length;
+}
+
+static void editorFilesKey(int key) {
+    if (key==PASTE_BEGIN) { files.pasting=1; return; }
+    if (key==PASTE_END) { files.pasting=0; return; }
+    if (files.prompt) { filesEditName(key); return; }
+    if (files.pasting) return;
+    filesLayout view=filesWindow();
+    switch (key) {
+        case '\x1b': case 'q': editorCloseFiles(); break;
+        case 'h': case ARROW_LEFT: case BACKSPACE: filesGoUp(); break;
+        case 'l': case ARROW_RIGHT: filesOpenSelection(1); break;
+        case '\r': case '\n': filesOpenSelection(0); break;
+        case 'j': case ARROW_DOWN: filesMove(1); break;
+        case 'k': case ARROW_UP: filesMove(-1); break;
+        case PAGE_UP: filesMove(-view.rows); break;
+        case PAGE_DOWN: filesMove(view.rows); break;
+        case KEY_HOME: case 'g': filesSelect(0); break;
+        case KEY_END: case 'G': if (files.current.count) filesSelect(files.current.count-1); break;
+        case 's': files.source=!files.source; filesSchedulePreview(); break;
+        case 'r': filesStartPrompt(FILES_RENAME); break;
+        case 'a': filesStartPrompt(FILES_CREATE); break;
+        case ' ': filesToggleMark(); break;
+        case 'd': filesDeleteSelection(); break;
+        case 'u': filesUndoLast(); break;
+        case '.': {
+            const char *name=files.current.count?files.current.entries[files.selected].name:NULL;
+            files.hidden=!files.hidden;
+            if (filesChangeDirectory(files.directory,name)<0) {
+                files.hidden=!files.hidden;
+                snprintf(files.message,sizeof(files.message)," %s",strerror(errno));
+                files.dirty=1;
+            }
+            break;
+        }
+        case MOUSE_UP: case MOUSE_DOWN: case MOUSE_CLICK:
+            if (view.width && G.mousey>=view.y+3 && G.mousey<view.y+3+view.rows &&
+                G.mousex>=filesCurrentColumn(view) && G.mousex<filesPreviewColumn(view)-1) {
+                if (key==MOUSE_CLICK) filesSelect(files.currentTop+(size_t)(G.mousey-view.y-3));
+                else filesMove(key==MOUSE_UP?-1:1);
+            }
+            break;
+        default: break;
+    }
+}
+
+static int64_t editorFilesWake(void) {
+    return files.previewAt && files.previewAt < files.refreshAt ? files.previewAt : files.refreshAt;
+}
+
+static void editorRefreshScreen(void) {
+    if (!editorFilesActive()) { editorRefreshEditor(); return; }
+    filesCheckForChanges();
+    if (screenChanged) {
+        filesDropImage();
+        editorClearImages();
+        editorRefreshEditor();
+        files.dirty=1;
+    } else {
+        editorUpdateSystemStatus();
+        editorCheckExternalFiles();
+    }
+    editorDrawFiles();
+}
+
 /* Cooperative tasks run after input batches. The current buffer owns their
  * state; no detached workers or concurrent mutations are introduced. */
 static int editorWhichKeyTick(int64_t now) {
@@ -15745,6 +17119,7 @@ static int editorWhichKeyTick(int64_t now) {
     return 1;
 }
 static int64_t editorSyntaxWake(void) {
+    if (editorFilesActive()) return editorFilesWake();
     if (E.hexView || G.screenrows <= 0 || G.screencols <= 0) return 0;
     if (E.syntaxResumeAt) return E.syntaxResumeAt;
     if (editorHtmlRendered() && E.htmlRenderAt) return E.htmlRenderAt;
@@ -15765,6 +17140,11 @@ static int editorPumpTasks(void){
     if(editorWhichKeyTick(now))changed=1;
     return changed;
 }
+
+static int editorGuideAnimating(void) {
+    return !editorFilesActive() && !E.hexView && E.guide.running && G.screenrows>0 && G.screencols>0;
+}
+
 int main(int argc, char *argv[]) {
 
     setlocale(LC_CTYPE, "");
@@ -15798,7 +17178,7 @@ int main(int argc, char *argv[]) {
         editorWatchEnsure();
         int64_t now = editorNowMs();
         int64_t wake = nextStatusSample < nextFileCheck ? nextStatusSample : nextFileCheck;
-        if ((pendingFrame || (!E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0)) && nextFrame < wake) wake = nextFrame;
+        if ((pendingFrame || editorGuideAnimating()) && nextFrame < wake) wake = nextFrame;
         if (escapeDeadline && escapeDeadline < wake) wake = escapeDeadline;
         wake=editorTaskWake(now,wake);
         if ((clipboardReapCount || mdOpenCount) && now + 50 < wake) wake = now + 50;
@@ -15841,6 +17221,12 @@ int main(int argc, char *argv[]) {
             }
             if (key != -1) {
                 handledInput = 1;
+                if (editorFilesActive()) {
+                    editorFilesKey(key);
+                    pendingFrame=1;
+                    if (editorNowMs()>=batchEnd) break;
+                    continue;
+                }
                 if (editorTerminalKey(key)) {
                     pendingFrame=1;
                     if (editorNowMs()>=batchEnd) break;
@@ -15870,14 +17256,14 @@ int main(int argc, char *argv[]) {
         int timed = now >= nextStatusSample || now >= nextFileCheck;
         int64_t syntaxWake = editorSyntaxWake();
         int syntaxDue = syntaxWake && now >= syntaxWake;
-        int animation = !E.hexView && E.guide.running && G.screenrows > 0 && G.screencols > 0;
+        int animation = editorGuideAnimating();
         /* Echo a drained input batch now. Keep continuous traffic and
            bracketed paste on the frame clock. */
         if (timed || syntaxDue || (terminalUpdate&TERMINAL_ECHO) ||
             (handledInput && drainedInput && !pasteActive && !terminal.pasting) ||
             ((pendingFrame || animation) && now >= nextFrame)) {
             editorRefreshScreen();
-            int interval = !E.hexView && E.guide.running ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
+            int interval = animation ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
             int64_t done = editorNowMs();
             nextFrame = now + interval;
             if (nextFrame <= done) nextFrame += ((done - nextFrame) / interval + 1) * interval;
