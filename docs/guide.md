@@ -4,6 +4,7 @@
 
 - [Build and install](#build-and-install)
 - [Edit and navigate](#edit-and-navigate)
+- [Git changes](#git-changes)
 - [Browse files](#browse-files)
 - [Write Markdown](#write-markdown)
 - [Preview and edit HTML](#preview-and-edit-html)
@@ -23,7 +24,9 @@ make -j4
 ./svim README.md
 ```
 
-Use a UTF-8 locale and a true-color terminal. A [Nerd Font](https://www.nerdfonts.com/) provides the default icons. The `make deps` target fetches the generated C, NASM, HTML, CSS, and Markdown parsers. Subsequent builds use those files offline. If you keep the parsers in `grammars/`, use `make deps DEPS_DIR=grammars` to fill in any missing parsers.
+Use a UTF-8 locale and a true-color terminal. A [Nerd Font](https://www.nerdfonts.com/) provides the default icons. The `make deps` target fetches the generated C, NASM, Makefile, HTML, CSS, and Markdown parsers. Subsequent builds use those files offline. If you keep the parsers in `grammars/`, use `make deps DEPS_DIR=grammars` to fill in any missing parsers.
+
+Run `make test-fast` for the optimized regression suite. With a compiler that supports AddressSanitizer and UndefinedBehaviorSanitizer, `make test` also checks three build configurations.
 
 ### Install to your account
 
@@ -65,11 +68,23 @@ make -j4
 make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0 -DNERD_BATTERY_ICONS=0'
 ```
 
-For a custom grammar checkout, set `DEPS_DIR` or the individual `C_SRC`, `NASM_SRC`, `HTML_SRC`, `CSS_SRC`, `MD_SRC`, and `MD_INLINE_SRC` paths. `GRAMMAR_LIBS` links prebuilt libraries for all six grammar entry points. On fresh checkouts, `C_REF`, `NASM_REF`, `HTML_REF`, `CSS_REF`, and `MD_REF` select branches or tags for `make deps`. HTML and CSS default to `v0.23.2`, and Markdown defaults to `split_parser`. Use `make help` for build targets and overrides.
+For a custom grammar checkout, set `DEPS_DIR` or the individual `C_SRC`, `NASM_SRC`, `HTML_SRC`, `CSS_SRC`, `MAKE_SRC`, `MD_SRC`, and `MD_INLINE_SRC` paths. `GRAMMAR_LIBS` links prebuilt libraries for all seven grammar entry points. On fresh checkouts, `C_REF`, `NASM_REF`, `HTML_REF`, `CSS_REF`, `MAKE_REF`, and `MD_REF` select branches or tags for `make deps`. HTML and CSS default to `v0.23.2`, Makefile to `v1.1.1`, and Markdown to `split_parser`. Use `make help` for build targets and overrides.
 
 ## Edit and navigate
 
-Running `svim` with no arguments opens an empty workspace. Pass several paths to open them as tabs. Inside SkyVim, enter `:edit "notes with spaces.md"` to open a file. Saving a new buffer creates its file.
+Run `svim` without arguments to open the dashboard. Use `j` / `k` or the arrow keys to select an action, then press `Enter`. You can also click an action or press its key directly.
+
+| Key | Action |
+| --- | --- |
+| `f` | Browse the working directory. |
+| `e` | Start an `:edit` command to open or create a file. |
+| `t` | Open the terminal. |
+| `?` | Show keyboard shortcuts. |
+| `q` | Quit SkyVim. |
+
+![SkyVim dashboard with five actions and the working directory](screenshots/dashboard.png)
+
+Pass several paths to `svim` to open them as tabs. Inside SkyVim, enter `:edit "notes with spaces.md"` to open a file. Saving a new buffer creates its file.
 
 ### Edit a file
 
@@ -90,13 +105,39 @@ Text saves preserve LF, CRLF, and whether the file ends in a newline. SkyVim rel
 
 ![Which-key over a NASM source file](screenshots/which-key.png)
 
+### Syntax highlighting and indentation
+
 Tree-sitter highlights C (`.c`, `.h`), NASM (`.asm`, `.nasm`, `.inc`), Markdown, HTML (`.html`, `.htm`), and CSS (`.css`), including CSS in HTML `<style>` blocks. The default syntax parsing limit is 4 MiB.
+
+Makefile highlighting recognizes `Makefile`, `GNUmakefile`, `BSDmakefile`, `Makefile.in`, `Makefile.am`, `Makefile.local`, and the extensions `.mk`, `.mak`, and `.make`. These names are case-insensitive.
+
+In C and NASM, the active block has a single-color indentation guide. Short blocks fade in immediately and longer guides extend down the block. Rebuild with `make CPPFLAGS=-DINDENT_ANIMATION_MS=0` for static guides or `make CPPFLAGS=-DINDENT_GUIDES=0` to hide them.
+
+## Git changes
+
+Open a file inside a Git working tree with `git` on your `PATH`. SkyVim finds the repository from the active file's directory. The status bar shows the branch, or a short commit ID beginning with `@` for a detached HEAD. Narrow windows may hide the counts or shorten the branch name.
+
+![Git changes in C source with two additions, two modifications, and one deletion](screenshots/code.png)
+
+In this example, `main +2 ~2 -1` describes the current file relative to the last commit (`HEAD`). The comparison includes staged, unstaged, and unsaved edits. Saving or staging alone leaves the markers in place. SkyVim refreshes them after a commit or branch switch.
+
+| Count | Sign beside the line number |
+| --- | --- |
+| `+2` | Green bar on each added line. |
+| `~2` | Blue bar on each modified line. |
+| `-1` | Red line below the preceding row, or above the first row for a deletion at the start. |
+
+New files absent from `HEAD` show additions unless Git ignores them. SkyVim reads Git data in the background and compares edits in memory after a short pause. It never stages or commits files. Line markers are disabled in HEX view and when either text version exceeds 4 MiB or 150,000 lines. Large rewrites that exceed the diff budget use an approximate line-by-line comparison.
 
 ## Browse files
 
 Enter `:files` or press `Space e` in Normal mode. The centered window shows the parent directory on the left, the current directory in the middle, and a preview on the right. It starts in the active file's directory, or in the shell's working directory when no file is open.
 
-The preview shows directory contents, rendered Markdown and HTML, syntax-highlighted code, and local PNG or JPEG images. Image display uses Kitty graphics. JPEG support depends on the build. The lists refresh automatically when another program adds, removes, or renames entries. The current selection and any filename you are typing are preserved when possible.
+Scroll over the **right pane** to read more of a document, source file, directory listing, or binary dump. The middle pane keeps its selection. Changing the selection or pressing `s` resets the preview to the top. Large files load in chunks, so formatting that spans chunks can differ from the full editor.
+
+The single-line footer shows file size or directory entry count, permissions, creation time, and modification time. Creation time shows `N/A` when unavailable. For a symbolic link, the footer describes the link and the preview follows its target.
+
+The preview renders Markdown and HTML, highlights code, and displays local PNG or JPEG images. Image display uses Kitty graphics. JPEG support depends on the build. The lists refresh automatically when another program adds, removes, or renames entries. The current selection and any filename you are typing are preserved when possible.
 
 | Key | Action |
 | --- | --- |

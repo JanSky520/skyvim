@@ -27,12 +27,13 @@ make -j4
 
 Run `make install` to install the `svim` command. See the [build guide](docs/guide.md#build-and-install) for older distribution packages, installation paths, and optional JPEG support.
 
-If you're updating an existing checkout, run `make deps` again before building to fetch the HTML and CSS grammars.
+When updating an existing checkout, run `make deps` before rebuilding to fetch missing parsers, including the Makefile grammar.
 
 ## Quick start
 
+- Run `svim` to open the [dashboard](docs/guide.md#edit-and-navigate). Press `f` to browse files, `e` to open or create a file, `t` for the terminal, or `?` for shortcuts.
 - Run `svim README.md skyvim.c` to open both files. Click a tab to switch, or use `:edit <file>` to open another.
-- Press `Space e` in Normal mode or enter `:files` to browse files. Use `Enter` to open the selected file as a tab.
+- Press `Space e` in Normal mode or enter `:files` to browse files. Scroll over the right pane to read the preview without changing the selection. Press `Enter` to open the file.
 - Move with `h`, `j`, `k`, `l` or the arrow keys. Press `i` to edit and `Esc` to return to Normal mode.
 - Use `/text` to search, `:write` to save, and `:quit` to exit. Press `Space` and pause for Which-key.
 - Open a Markdown or HTML file for a rendered view. Press `i` to edit its current source line, or use `s` in Normal mode to switch between the rendered view and full source.
@@ -41,8 +42,9 @@ If you're updating an existing checkout, run `make deps` again before building t
 ## Features
 
 - **Modal editing** with tabs, Visual selection, undo, live search, Which-key, and command completion.
-- **File manager** with three-pane browsing, image and document previews, automatic directory refresh, batch deletion, and undo. [File manager guide](docs/guide.md#browse-files)
-- **Code editing** with Tree-sitter highlighting for C, NASM, HTML, CSS, and Markdown, plus rainbow brackets and indentation guides for C and NASM.
+- **[Git integration](docs/guide.md#git-changes)** shows the current branch and counts of added, modified, and deleted lines in the active file. Markers beside line numbers include unsaved edits.
+- **[File manager](docs/guide.md#browse-files)** with three panes, scrollable previews, a one-line metadata bar, automatic refresh, batch deletion, and undo.
+- **Code editing** with Tree-sitter highlighting for C, NASM, Makefiles, HTML, CSS, and Markdown. C and NASM also have rainbow brackets and animated single-color indentation guides.
 - **Markdown** with live rendering, a synchronized outline, heading folds, wrapped tables, tasks, links, footnotes, and formatting shortcuts.
 - **HTML preview** with common CSS text and block styles from inline declarations, style blocks, and local stylesheets.
 - **Image previews** for local PNG and optional JPEG, in Markdown or directly. The standalone viewer adds zoom, pan, and a details sidebar.
@@ -51,7 +53,7 @@ If you're updating an existing checkout, run `make deps` again before building t
 
 ## Screenshots
 
-![Three-pane file manager with a rendered Markdown preview and two files marked for a batch operation](docs/screenshots/files.png)
+![File manager with a Markdown preview, two marked files, and a single row for size, permissions, and timestamps](docs/screenshots/files.png)
 
 | HTML preview and source editing | Image preview |
 | --- | --- |
@@ -59,7 +61,7 @@ If you're updating an existing checkout, run `make deps` again before building t
 
 | Code editing | Embedded terminal |
 | --- | --- |
-| ![C syntax highlighting, rainbow brackets, and live search matches](docs/screenshots/code.png) | ![Compiling and running a C program in the terminal pane beside the Markdown outline](docs/screenshots/terminal.png) |
+| ![C source with Git line markers, a single-color indentation guide, and branch and line counts in the status bar](docs/screenshots/code.png) | ![Compiling and running a C program in the terminal pane beside the Markdown outline](docs/screenshots/terminal.png) |
 
 ## Roadmap
 

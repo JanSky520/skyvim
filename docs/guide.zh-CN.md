@@ -4,6 +4,7 @@
 
 - [编译与安装](#编译与安装)
 - [编辑与导航](#编辑与导航)
+- [Git 改动标记](#git-改动标记)
 - [管理文件](#管理文件)
 - [编写 Markdown](#编写-markdown)
 - [预览与编辑 HTML](#预览与编辑-html)
@@ -23,7 +24,9 @@ make -j4
 ./svim README.zh-CN.md
 ```
 
-使用 UTF-8 locale 和支持真彩色的终端。安装 Nerd Font 后可显示默认图标。`make deps` 下载 C、NASM、HTML、CSS 和 Markdown 的解析器源码，之后可以离线编译。如果使用 `grammars/` 目录存放解析器，可用 `make deps DEPS_DIR=grammars` 补齐缺少的语法。 [Nerd Font](https://www.nerdfonts.com/)
+使用 UTF-8 locale 和支持真彩色的终端。安装 Nerd Font 后可显示默认图标。`make deps` 下载 C、NASM、Makefile、HTML、CSS 和 Markdown 的解析器源码，之后可以离线编译。如果使用 `grammars/` 目录存放解析器，可用 `make deps DEPS_DIR=grammars` 补齐缺少的语法。 [Nerd Font](https://www.nerdfonts.com/)
+
+运行 `make test-fast` 可在开启编译优化的情况下执行回归测试。如果编译器支持 AddressSanitizer 和 UndefinedBehaviorSanitizer，还可以运行 `make test` 检查三种构建配置。
 
 ### 安装到当前账户
 
@@ -65,11 +68,23 @@ make -j4
 make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0 -DNERD_BATTERY_ICONS=0'
 ```
 
-如果解析器源码放在自定义位置，可设置 `DEPS_DIR`，或分别指定 `C_SRC`、`NASM_SRC`、`HTML_SRC`、`CSS_SRC`、`MD_SRC` 和 `MD_INLINE_SRC`。`GRAMMAR_LIBS` 可链接提供六个语法入口的预编译库。首次下载时，可用 `C_REF`、`NASM_REF`、`HTML_REF`、`CSS_REF` 和 `MD_REF` 指定分支或标签。HTML 和 CSS 默认使用 `v0.23.2`，Markdown 默认使用 `split_parser`。运行 `make help` 可查看构建目标和可配置参数。
+如果解析器源码放在自定义位置，可设置 `DEPS_DIR`，或分别指定 `C_SRC`、`NASM_SRC`、`HTML_SRC`、`CSS_SRC`、`MAKE_SRC`、`MD_SRC` 和 `MD_INLINE_SRC`。`GRAMMAR_LIBS` 可链接提供七个语法入口的预编译库。首次下载时，可用 `C_REF`、`NASM_REF`、`HTML_REF`、`CSS_REF`、`MAKE_REF` 和 `MD_REF` 指定分支或标签。HTML 和 CSS 默认使用 `v0.23.2`，Makefile 使用 `v1.1.1`，Markdown 使用 `split_parser`。运行 `make help` 可查看构建目标和可配置参数。
 
 ## 编辑与导航
 
-直接运行 `svim` 会进入空工作区。启动时传入多个文件路径，可在多个标签中打开它们。编辑器里可用 `:edit "带空格的文件名.md"` 打开文件。新缓冲区在首次保存时创建文件。
+直接运行 `svim` 进入启动页。用 `j`、`k` 或上下方向键选择操作，按回车确认。也可以用鼠标点击菜单，或直接按对应快捷键。
+
+| 按键 | 操作 |
+| --- | --- |
+| `f` | 浏览当前工作目录。 |
+| `e` | 进入 `:edit` 命令输入框，打开或新建文件。 |
+| `t` | 打开内置终端。 |
+| `?` | 查看快捷键。 |
+| `q` | 退出 SkyVim。 |
+
+![SkyVim 启动页，显示五个常用操作和当前工作目录](screenshots/dashboard.png)
+
+启动时传入多个文件路径，可在多个标签中打开它们。编辑器里可用 `:edit "带空格的文件名.md"` 打开文件。新缓冲区在首次保存时创建文件。
 
 ### 编辑文件
 
@@ -90,13 +105,39 @@ make CPPFLAGS='-DNERD_FILE_ICONS=0 -DNERD_MARKDOWN_ICONS=0 -DNERD_STATUS_ICONS=0
 
 ![NASM 源码及 Which-key 快捷键提示](screenshots/which-key.png)
 
+### 语法高亮与缩进线
+
 Tree-sitter 语法高亮支持 C（`.c`、`.h`）、NASM（`.asm`、`.nasm`、`.inc`）、Markdown、HTML（`.html`、`.htm`）和 CSS（`.css`），包括 HTML 的 `<style>` 代码块。语法解析的默认上限为 4 MiB。
+
+Makefile 高亮支持 `Makefile`、`GNUmakefile`、`BSDmakefile`、`Makefile.in`、`Makefile.am`、`Makefile.local` 以及扩展名为 `.mk`、`.mak`、`.make` 的文件，匹配时忽略大小写。
+
+编辑 C 或 NASM 时，当前代码块会显示单色缩进线。短块从第一帧开始淡入，长块逐行向下展开。用 `make CPPFLAGS=-DINDENT_ANIMATION_MS=0` 重新编译可关闭动画，改用 `make CPPFLAGS=-DINDENT_GUIDES=0` 可隐藏缩进线。
+
+## Git 改动标记
+
+当 `PATH` 中有 `git` 命令时，打开 Git 工作区内的文件，SkyVim 会从当前文件所在目录查找仓库。状态栏显示当前分支，处于分离 HEAD 状态时显示以 `@` 开头的短提交号。窗口较窄时，状态栏会隐藏行数统计或缩短分支名。
+
+![C 源码中的 Git 标记，显示新增两行、修改两行、删除一行](screenshots/code.png)
+
+图中的 `main +2 ~2 -1` 表示当前文件相对 `main` 分支最近一次提交（`HEAD`）的改动。比较范围包括已暂存、未暂存和未保存的编辑。单独保存或暂存后，标记仍会保留。提交或切换分支后，SkyVim 会自动刷新标记。
+
+| 统计 | 行号左侧的标记 |
+| --- | --- |
+| `+2` | 新增两行，每行旁有一条绿色竖线。 |
+| `~2` | 修改两行，每行旁有一条蓝色竖线。 |
+| `-1` | 删除了一行。红色横线标在前一行下方，若从文件开头删除则标在首行上方。 |
+
+尚未提交的新文件会显示为新增，Git 忽略的文件除外。SkyVim 在后台读取 Git 信息，输入稍停后在内存中比较文本，不会自动暂存或提交。HEX 视图不显示行号标记。任一版本超过 4 MiB 或 15 万行时也会跳过逐行比较。大范围改写超出计算预算时，按行位置近似比较。
 
 ## 管理文件
 
 在普通模式输入 `:files`，或依次按空格和 `e`。浮窗居中打开，左栏显示上级目录，中栏显示当前目录，右栏预览选中项。已打开文件时从该文件所在目录开始浏览，空工作区则从启动 `svim` 时的工作目录开始。
 
-右栏可以预览目录内容、Markdown 和 HTML 渲染、带语法高亮的源码，以及本地 PNG 和 JPEG 图片。图片显示依赖 Kitty 图形协议，JPEG 需要启用编译支持。其他程序增删或重命名文件时，列表会自动刷新，并尽量保留当前选中项和正在输入的文件名。
+在**右栏**使用鼠标滚轮，可上下翻看文档、源码、目录列表和二进制文件的十六进制内容。中栏的选中项保持不变。切换选中项或按 `s` 切换预览模式后，预览回到顶部。大文件按需分块加载，跨块的排版可能与打开完整文件时有所不同。
+
+单行底栏从左到右显示文件大小（目录显示条目数）、权限、创建时间和修改时间。文件系统不提供创建时间时显示 `N/A`。选中符号链接时，底栏显示链接本身的信息，右栏预览链接目标。
+
+右栏支持渲染 Markdown 和 HTML、显示带语法高亮的源码，以及预览本地 PNG 和 JPEG 图片。图片显示依赖 Kitty 图形协议，JPEG 需要启用编译支持。其他程序增删或重命名文件时，列表会自动刷新，并尽量保留当前选中项和正在输入的文件名。
 
 | 按键 | 操作 |
 | --- | --- |

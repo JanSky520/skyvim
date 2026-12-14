@@ -27,12 +27,13 @@ make -j4
 
 执行 `make install` 安装 `svim` 命令。旧版发行版依赖、安装路径和可选 JPEG 支持见[编译指南](docs/guide.zh-CN.md#编译与安装)。
 
-从旧版本更新时，编译前再执行一次 `make deps`，获取新增的 HTML 和 CSS 语法。
+从旧版本升级时，编译前再执行一次 `make deps`，补齐 Makefile 等缺少的语法解析器。
 
 ## 基本用法
 
+- 直接运行 `svim` 进入[启动页](docs/guide.zh-CN.md#编辑与导航)。按 `f` 浏览文件，`e` 打开或新建文件，`t` 打开终端，`?` 查看快捷键。
 - 运行 `svim README.zh-CN.md skyvim.c` 同时打开两个文件。点击标签页切换，或用 `:edit <文件>` 打开其他文件。
-- 在普通模式依次按空格和 `e`，或输入 `:files` 打开文件管理器。选中文件后按回车即可在标签页中打开。
+- 在普通模式依次按空格和 `e`，或输入 `:files` 打开文件管理器。在右栏滚动可翻看预览，选中的文件保持不变。按回车打开文件。
 - 用 `h`、`j`、`k`、`l` 或方向键移动光标。按 `i` 开始编辑，按 `Esc` 回到普通模式。
 - 用 `/文字` 搜索、`:write` 保存、`:quit` 退出。按下空格稍等片刻，可查看 Which-key 提示。
 - 打开 Markdown 或 HTML 文件进入渲染视图。按 `i` 编辑当前行源码，在普通模式按 `s` 切换渲染视图和完整源码。
@@ -41,8 +42,9 @@ make -j4
 ## 主要功能
 
 - **模态编辑**支持多标签、可视选择、撤销、即时搜索、Which-key 和命令补全。
-- **文件管理器**提供三栏浏览、图片和文档预览、目录自动刷新、批量删除和撤销。 [文件管理指南](docs/guide.zh-CN.md#管理文件)
-- **代码编辑**支持 C、NASM、HTML、CSS 和 Markdown 的 Tree-sitter 语法高亮，并为 C 和 NASM 提供彩虹括号和缩进指引。
+- **[Git 集成](docs/guide.zh-CN.md#git-改动标记)**在状态栏显示分支和当前文件新增、修改、删除的行数。行号旁的标记也会反映未保存的编辑。
+- **[文件管理器](docs/guide.zh-CN.md#管理文件)**提供三栏浏览、可滚动的预览和单行文件信息栏，支持目录自动刷新、批量删除和撤销。
+- **代码编辑**支持 C、NASM、Makefile、HTML、CSS 和 Markdown 的 Tree-sitter 语法高亮。C 和 NASM 还支持彩虹括号和带淡入动画的单色缩进线。
 - **Markdown**支持实时渲染、同步大纲、标题折叠、表格软换行、任务列表、链接、脚注和格式化快捷键。
 - **HTML 预览**支持行内样式、`<style>` 和本地样式表中的常用 CSS 文本与块级样式。
 - **图片预览**支持直接打开或在 Markdown 中显示本地 PNG 和可选 JPEG。独立查看器提供缩放、平移和右侧详情栏。
@@ -51,7 +53,7 @@ make -j4
 
 ## 功能截图
 
-![三栏文件管理器，右侧渲染 Markdown，中间标记了两个待批量操作的文件](docs/screenshots/files.png)
+![文件管理器中已标记两个文件，右栏预览 Markdown，底栏显示大小、权限和时间](docs/screenshots/files.png)
 
 | HTML 预览与源码编辑 | 图片预览 |
 | --- | --- |
@@ -59,7 +61,7 @@ make -j4
 
 | 代码编辑 | 内置终端 |
 | --- | --- |
-| ![C 语法高亮、彩虹括号和即时搜索结果](docs/screenshots/code.png) | ![保留 Markdown 大纲的同时，在内置终端编译并运行 C 程序](docs/screenshots/terminal.png) |
+| ![C 源码中的 Git 行号标记、单色缩进线，以及状态栏里的分支和改动行数](docs/screenshots/code.png) | ![保留 Markdown 大纲的同时，在内置终端编译并运行 C 程序](docs/screenshots/terminal.png) |
 
 ## 未来方向
 
