@@ -57,7 +57,82 @@ static void testFilesDetails(const char *path) {
     assert((files.previewEntry.info.st_mode & 0777) == 0640);
 }
 
+static void assertFilesPreviewRow(int index, const char *text) {
+    const abuf *line=filesPreviewRow(index,0);
+    assert(line);
+    size_t n=strlen(text);
+    for (size_t i=0;i+n<=line->len;i++) if (!memcmp(line->b+i,text,n)) return;
+    assert(0 && "missing preview text");
+}
+
+static void testFilesPreviewScroll(void) {
+    char directory[]="/tmp/skyvim-preview.XXXXXX";
+    assert(mkdtemp(directory));
+    char path[PATH_MAX], folder[PATH_MAX], child[PATH_MAX];
+    assert(filesJoin(path,directory,"lines.txt") && filesJoin(folder,directory,"sub"));
+    assert(mkdir(folder,0700)==0);
+    for (int i=0;i<20;i++) {
+        char name[16];
+        snprintf(name,sizeof(name),"item%02d",i);
+        assert(filesJoin(child,folder,name));
+        int fd=open(child,O_CREAT|O_EXCL|O_WRONLY,0600);
+        assert(fd>=0 && close(fd)==0);
+    }
+    FILE *out=fopen(path,"w");
+    assert(out);
+    for (int i=0;i<1800;i++)
+        assert(fprintf(out,"row%04d 中文%070d\r\n",i,i)>0);
+    assert(fclose(out)==0);
+    G.terminalrows=24;
+    G.screencols=100;
+    filesLayout view=filesWindow();
+    assert(filesChangeDirectory(directory,"lines.txt")==0);
+    size_t selected=files.selected;
+    filesBuildPreview(view.preview-2,view.rows);
+    G.mousex=filesPreviewColumn(view)+1;
+    G.mousey=view.y+2;
+    editorFilesKey(MOUSE_DOWN);
+    G.mousey++;
+    editorFilesKey(MOUSE_CLICK);
+    editorFilesKey(MOUSE_UP);
+    assertFilesPreviewRow(0,"row0000 中文");
+    /* Scroll across sample and UTF-8 boundaries, then back into evicted pages. */
+    for (int i=1;i<=1800;i++) {
+        editorFilesKey(MOUSE_DOWN);
+        int top=i<1800-view.rows?i:1800-view.rows;
+        char expected[16];
+        snprintf(expected,sizeof(expected),"row%04d",top);
+        assertFilesPreviewRow(0,expected);
+        snprintf(expected,sizeof(expected),"row%04d",top+view.rows-1);
+        assertFilesPreviewRow(view.rows-1,expected);
+    }
+    assert(files.selected==selected && files.currentTop==0 && !files.firstPage.lines);
+    for (int i=0;i<1800;i++) editorFilesKey(MOUSE_UP);
+    assertFilesPreviewRow(0,"row0000 中文");
+    assert(files.topPage==&files.firstPage && !files.previewTop);
+    editorFilesKey(MOUSE_DOWN);
+    assertFilesPreviewRow(0,"row0001");
+    G.mousex=filesCurrentColumn(view);
+    editorFilesKey(MOUSE_UP);
+    assert(files.selected==0 && !files.previewTop && files.previewAt);
+    G.mousex=filesPreviewColumn(view);
+    editorFilesKey(MOUSE_DOWN);
+    assertFilesPreviewRow(0,"item01");
+    for (int i=0;i<20;i++) editorFilesKey(MOUSE_DOWN);
+    assertFilesPreviewRow(view.rows-1,"item19");
+    editorFilesKey('s');
+    assert(!files.previewTop && !files.firstPage.lines);
+    editorCloseFiles();
+    for (int i=0;i<20;i++) {
+        char name[16];
+        snprintf(name,sizeof(name),"item%02d",i);
+        assert(filesJoin(child,folder,name) && unlink(child)==0);
+    }
+    assert(unlink(path)==0 && rmdir(folder)==0 && rmdir(directory)==0);
+}
+
 static void testFilesChecks(void) {
+    testFilesPreviewScroll();
     char directory[] = "/tmp/skyvim-files-test.XXXXXX";
     assert(mkdtemp(directory));
     char path[PATH_MAX], replacement[PATH_MAX], linkPath[PATH_MAX], subdir[PATH_MAX];

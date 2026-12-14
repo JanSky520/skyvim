@@ -47,9 +47,9 @@ static void testLongFilePreview(void) {
     static const char prefix[] = "first line\nsecond long line ";
     memcpy(text, prefix, sizeof(prefix) - 1);
     length = filesPreviewTextLength(text, sizeof(text), 1);
-    filesPreviewText("sample.txt", text, length, 60, 4);
-    assert(files.textRows == 2);
-    assert(files.lines[1].len == 60 && !memcmp(files.lines[1].b, "second long line ", 17));
+    filesPreviewText(&files.firstPage, "sample.txt", text, length, 60, 4);
+    assert(files.firstPage.count == 2);
+    assert(files.firstPage.lines[1].len == 60 && !memcmp(files.firstPage.lines[1].b, "second long line ", 17));
     editorCloseFiles();
 }
 

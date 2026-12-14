@@ -96,8 +96,8 @@ extern const TSLanguage *tree_sitter_make(void);
 #define SYNTAX_RESUME_DELAY_MS 8
 #define SYNTAX_PREVIEW_BYTES (32u * 1024u)
 #define BRACKET_SCAN_SLICE_MS 2
-#define GUIDE_GRADIENT_PERIOD 24
-#define GUIDE_PHASES 4
+#define GUIDE_FADE_MS 88
+#define GUIDE_ROW_DELAY_MS 12
 #define INPUT_BATCH_MAX 256
 #define PASTE_BATCH_MAX 4096
 #ifndef CLIPBOARD_TIMEOUT_MS
@@ -531,10 +531,9 @@ typedef struct bracketScan {
 
 typedef struct indentScope {
     int first, end, column;
-    int reveal, animFirst, animEnd;
-    int phase;
+    int animFirst, animEnd;
+    int elapsed, duration, fade;
     int64_t started;
-    int running;
 } indentScope;
 
 enum undoKind { UNDO_ROW_RESTORE, UNDO_ROW_INSERT, UNDO_ROW_REMOVE,
@@ -7447,64 +7446,75 @@ static indentScope editorGuideFind(void) {
     return result;
 }
 
-static void editorGuideAdvance(indentScope *guide, int64_t now) {
-    if (!guide->running) return;
-    int64_t elapsed = now - guide->started;
-    int64_t duration = INDENT_ANIMATION_MS;
-    if (elapsed >= duration || duration <= 0) {
-        guide->reveal = guide->end; guide->phase = 0; guide->running = 0;
-    } else if (elapsed >= 0) {
-        int64_t units = (int64_t)(guide->animEnd - guide->animFirst) * GUIDE_PHASES * elapsed / duration;
-        guide->reveal = guide->animFirst + (int)(units / GUIDE_PHASES);
-        guide->phase = (int)(units % GUIDE_PHASES);
-    }
+static void editorGuideStart(indentScope *guide, int64_t now) {
+    int viewEnd = E.rowoff + (G.screenrows < E.numrows - E.rowoff ? G.screenrows : E.numrows - E.rowoff);
+    guide->animFirst = guide->first > E.rowoff ? guide->first : E.rowoff;
+    guide->animEnd = guide->end < viewEnd ? guide->end : viewEnd;
+    int rows = guide->animEnd - guide->animFirst;
+    if (rows <= 0 || !INDENT_ANIMATION_MS) return;
+
+    /* Overlap adjacent fades. Only a long sweep needs the full time budget. */
+    int64_t duration = GUIDE_FADE_MS + (int64_t)(rows - 1) * GUIDE_ROW_DELAY_MS;
+    guide->duration = duration < INDENT_ANIMATION_MS ? (int)duration : INDENT_ANIMATION_MS;
+    guide->fade = guide->duration < GUIDE_FADE_MS ? guide->duration : GUIDE_FADE_MS;
+    guide->started = now;
 }
 
 static void editorGuideUpdate(int force, int64_t now) {
     if (force || !E.guideValid || E.guideCursorY != E.cy || E.guideCursorX != E.cx) {
         indentScope next = editorGuideFind();
         E.guideCursorY = E.cy; E.guideCursorX = E.cx; E.guideValid = 1;
-        if (next.first != E.guide.first || next.end != E.guide.end || next.column != E.guide.column) {
-            next.animFirst = next.first > E.rowoff ? next.first : E.rowoff;
-            int viewEnd = E.rowoff + (G.screenrows < E.numrows - E.rowoff ? G.screenrows : E.numrows - E.rowoff);
-            next.animEnd = next.end < viewEnd ? next.end : viewEnd;
-            next.started = now;
-            next.running = next.end > next.first && next.animEnd > next.animFirst && INDENT_ANIMATION_MS > 0;
-            next.reveal = next.running ? next.animFirst : next.end;
+        if (next.first != E.guide.first || next.column != E.guide.column) {
+            editorGuideStart(&next, now);
             E.guide = next;
+        } else {
+            /* Editing inside a block can move its end without entering a new scope. */
+            E.guide.end = next.end;
         }
     }
-    editorGuideAdvance(&E.guide, now);
+    if (E.guide.elapsed < E.guide.duration) {
+        int64_t elapsed = now - E.guide.started;
+        if (elapsed > E.guide.elapsed)
+            E.guide.elapsed = elapsed < E.guide.duration ? (int)elapsed : E.guide.duration;
+    }
 }
 
-static int editorGuideRowPhase(const indentScope *guide, int y) {
+/* Opacity in percent. Start visibly on the first frame, then ease out. */
+static int editorGuideOpacity(const indentScope *guide, int y) {
     if (y < guide->first || y >= guide->end) return 0;
-    if (y < guide->reveal) return GUIDE_PHASES;
-    return y == guide->reveal ? guide->phase : 0;
+    if (guide->elapsed >= guide->duration || y < guide->animFirst || y >= guide->animEnd) return 100;
+    int span = guide->animEnd - guide->animFirst - 1;
+    int delay = span ? (int)((int64_t)(y - guide->animFirst) * (guide->duration - guide->fade) / span) : 0;
+    int t = guide->elapsed - delay;
+    if (t < 0) return 0;
+    if (t >= guide->fade) return 100;
+    int left = guide->fade - t, square = guide->fade * guide->fade;
+    return 100 - (80 * left * left + square - 1) / square;
 }
 
 static int editorGuideOnRow(const indentScope *guide, int y) {
-    return editorGuideRowPhase(guide, y) > 0;
+    return editorGuideOpacity(guide, y) > 0;
 }
 
 static int editorGuideRowChanged(const indentScope *old, const indentScope *next, int y) {
-    int before = editorGuideRowPhase(old, y), after = editorGuideRowPhase(next, y);
-    return before != after || (after && (old->column != next->column || old->first != next->first || old->end != next->end));
+    int before = editorGuideOpacity(old, y), after = editorGuideOpacity(next, y);
+    return before != after || (after && old->column != next->column);
 }
 
-static void editorGuideRGB(const indentScope *guide, int y, unsigned char rgb[3]) {
-    static const unsigned char palette[][3] = {
-        {243, 139, 168}, {250, 179, 135}, {249, 226, 175},
-        {166, 227, 161}, {137, 180, 250}, {203, 166, 247}
-    };
-    int span = guide->end - guide->first;
-    int offset = y - guide->first;
-    int denominator = span > GUIDE_GRADIENT_PERIOD ? GUIDE_GRADIENT_PERIOD : (span > 1 ? span - 1 : 1);
-    int scaled = span > GUIDE_GRADIENT_PERIOD ? (offset % GUIDE_GRADIENT_PERIOD) * 6 : offset * 5;
-    int a = scaled / denominator;
-    int b = (a + 1) % 6;
-    int fraction = scaled % denominator;
-    for (int i = 0; i < 3; i++) rgb[i] = (unsigned char)((palette[a][i] * (denominator - fraction) + palette[b][i] * fraction + denominator / 2) / denominator);
+static void editorDrawGuideGlyph(abuf *ab, int y) {
+    int opacity = editorGuideOpacity(&E.guide, y);
+    if (opacity == 100) {
+        abAppend(ab, MOCHA_OUTLINE_EDGE, sizeof(MOCHA_OUTLINE_EDGE) - 1);
+    } else {
+        /* Blend the same outline color into the normal or active row background. */
+        int r = y == E.cy ? 49 : 30, g = y == E.cy ? 50 : 30, b = y == E.cy ? 68 : 46;
+        char color[32];
+        int len = snprintf(color, sizeof(color), "\x1b[38;2;%d;%d;%dm",
+                           r + (134-r)*opacity/100, g + (127-g)*opacity/100, b + (183-b)*opacity/100);
+        abAppend(ab, color, (size_t)len);
+    }
+    const char *glyph = utf8Width(0x254e) == 1 ? "╎" : utf8Width(0x250a) == 1 ? "┊" : ":";
+    abAppend(ab, glyph, strlen(glyph));
 }
 
 static void editorDrawIndent(abuf *ab, int from, int to, int indent, int y, const char *restore) {
@@ -7512,20 +7522,7 @@ static void editorDrawIndent(abuf *ab, int from, int to, int indent, int y, cons
         editorDrawSpaces(ab, to - from); return;
     }
     editorDrawSpaces(ab, E.guide.column - from);
-    int phase = editorGuideRowPhase(&E.guide, y);
-    unsigned char rgb[3]; editorGuideRGB(&E.guide, y, rgb);
-    if (phase < GUIDE_PHASES) {
-        static const unsigned char base[3] = {30, 30, 46}, surface[3] = {49, 50, 68};
-        const unsigned char *bg = y == E.cy ? surface : base;
-        int opacity = phase == 2 ? 4 : phase == 1 ? 2 : 3;
-        for (int i = 0; i < 3; i++) rgb[i] = (unsigned char)((rgb[i] * opacity + bg[i] * (4 - opacity)) / 4);
-    }
-    char color[32];
-    int n = snprintf(color, sizeof(color), "\x1b[38;2;%u;%u;%um", (unsigned)rgb[0], (unsigned)rgb[1], (unsigned)rgb[2]);
-    if (n > 0 && (size_t)n < sizeof(color)) abAppend(ab, color, (size_t)n);
-    const char *glyph = utf8Width(0x254e) == 1 ? "╎" : utf8Width(0x250a) == 1 ? "┊" : ":";
-    if (phase < 3 && utf8Width(0x2577) == 1 && (utf8Width(0x254e) == 1 || utf8Width(0x250a) == 1)) glyph = "╷";
-    abAppend(ab, glyph, strlen(glyph));
+    editorDrawGuideGlyph(ab, y);
     abAppend(ab, restore, strlen(restore));
     editorDrawSpaces(ab, to - E.guide.column - 1);
 }
@@ -7982,6 +7979,20 @@ static void editorRenderRow(abuf *ab, int y, abuf *row) {
     abAppend(old, row->b, row->len);
 }
 
+/* During a fade only the guide cell changes. Invalidate the cached full
+   row so a later scope change cannot leave the glyph behind. */
+static void editorDrawGuideCell(abuf *ab, int y, int fileY, int gutter) {
+    int left = E.guide.column - E.coloff;
+    if (left < 0 || left >= editorTextColumns() || fileY < 0 || fileY >= E.numrows) return;
+    erow *row = &E.row[fileY];
+    if (row->firstNonblank != row->size && E.guide.column >= editorIndentWidth(row)) return;
+    editorPosition(ab, y + 2, gutter + left + 1);
+    if (fileY == E.cy) abAppend(ab, MOCHA_SURFACE_BG, sizeof(MOCHA_SURFACE_BG) - 1);
+    editorDrawGuideGlyph(ab, fileY);
+    if (fileY == E.cy) abAppend(ab, MOCHA_BASE_BG, sizeof(MOCHA_BASE_BG) - 1);
+    if ((size_t)(y + 1) < renderRowCount) renderRows[y + 1].len = 0;
+}
+
 static const char *editorMarkdownGutterAccent(int y) {
     if (y >= E.numrows) return NULL;
     erow *row = &E.row[y];
@@ -7998,6 +8009,140 @@ static void editorDrawPositionLabelColor(abuf *ab,int active) {
     abAppend(ab,fg,strlen(fg));
 }
 
+/* One active Git snapshot. Never pass unsaved text to a subprocess. */
+#define GIT_MAX_BYTES (4u * 1024u * 1024u)
+#define GIT_MAX_ROWS 150000
+#define GIT_MAX_EDITS 1024
+enum gitSign { GIT_NONE, GIT_ADD, GIT_CHANGE, GIT_DELETE, GIT_TOP_DELETE };
+typedef struct gitDiff {
+    unsigned char *signs;
+    int rows, added, changed, removed;
+} gitDiff;
+
+typedef struct gitLine {
+    int offset, length, newline;
+} gitLine;
+
+enum gitTask { GIT_IDLE, GIT_DISCOVER, GIT_BLOB, GIT_IGNORE };
+static struct {
+    uint64_t owner, revision;
+    size_t bytes;
+    char path[PATH_MAX], directory[PATH_MAX], branch[PATH_MAX];
+    char head[PATH_MAX], common[PATH_MAX], ref[PATH_MAX], packed[PATH_MAX];
+    struct stat stamps[3];
+    int64_t checkAt, diffAt, deadline;
+    int ready, statusDirty, fd;
+    enum gitTask task;
+    pid_t pid;
+    abuf output, base;
+    gitLine *lines;
+    int count;
+    gitDiff diff;
+} gitView = {.fd=-1};
+
+static int gitCurrent(void) {
+    return gitView.owner && E.navigationId==gitView.owner && E.canonicalPath &&
+        !strcmp(gitView.path,E.canonicalPath);
+}
+
+static void gitHunk(gitDiff *diff, int at, int old, int count) {
+    int common=old<count?old:count;
+    diff->changed+=common;
+    diff->added+=count-common;
+    diff->removed+=old-common;
+    if (common) memset(diff->signs+at,GIT_CHANGE,(size_t)common);
+    if (count>common) memset(diff->signs+at+common,GIT_ADD,(size_t)(count-common));
+    if (old && !count) diff->signs[at?at-1:0]=at?GIT_DELETE:GIT_TOP_DELETE;
+}
+
+static int gitLineEqual(int a, int b) {
+    gitLine line=gitView.lines[a];
+    erow *row=&E.row[b];
+    return line.length==row->size && line.newline==(row->eol!=EOL_NONE) &&
+        (!line.length || !memcmp(gitView.base.b+line.offset,row->chars,(size_t)line.length));
+}
+
+/* Myers shortest edit path. Each diagonal stores the furthest base row
+   reached with d edits, of which j are deletions. Common ends cost no trace. */
+static void gitCompare(gitDiff *diff, int rows) {
+    int start=0, a=gitView.count, b=rows;
+    while (start<a && start<b && gitLineEqual(start,start)) start++;
+    while (a>start && b>start && gitLineEqual(a-1,b-1)) { a--; b--; }
+    a-=start; b-=start;
+    if (!a || !b) { gitHunk(diff,start,a,b); return; }
+
+    int limit=a+b<GIT_MAX_EDITS?a+b:GIT_MAX_EDITS;
+    int *trace=xmalloc((size_t)(limit+1)*(limit+2)/2*sizeof(int));
+    trace[0]=0;
+    for (int d=1;d<=limit;d++) {
+        int *cur=trace+d*(d+1)/2, *prev=cur-d;
+        for (int j=0;j<=d;j++) {
+            int del=j && (j==d || prev[j-1]>=prev[j]);
+            int x=prev[j-del]+del, y=x+d-2*j;
+            while (x<a && y<b && gitLineEqual(start+x,start+y)) { x++; y++; }
+            cur[j]=x;
+            if (x!=a || y!=b) continue;
+            int right=a, bottom=b;
+            for (;d;d--) {
+                prev=trace+d*(d-1)/2;
+                del=j && (j==d || prev[j-1]>=prev[j]);
+                j-=del;
+                int px=prev[j], py=px+d-1-2*j;
+                if (px+del<x) {
+                    gitHunk(diff,start+y,right-x,bottom-y);
+                    right=px+del; bottom=py+1-del;
+                }
+                x=px; y=py;
+            }
+            gitHunk(diff,start+y,right-x,bottom-y);
+            free(trace);
+            return;
+        }
+    }
+    free(trace);
+    /* Bound work on wholesale rewrites. Preserve unchanged lines in
+       position even when the edit distance exceeds the trace budget. */
+    int common=a<b?a:b;
+    for (int i=0;i<common;i++)
+        if (!gitLineEqual(start+i,start+i)) gitHunk(diff,start+i,1,1);
+    gitHunk(diff,start+common,a-common,b-common);
+}
+
+static void gitSetDiff(gitDiff next) {
+    gitDiff *old=&gitView.diff;
+    int end=old->rows>next.rows?old->rows:next.rows;
+    for (int i=0;i<end;i++) {
+        int before=i<old->rows?old->signs[i]:0;
+        int after=i<next.rows?next.signs[i]:0;
+        if (before!=after) editorMarkDisplay(i,0);
+    }
+    free(old->signs);
+    *old=next;
+    gitView.statusDirty=1;
+}
+
+static void gitUpdateDiff(void) {
+    gitView.diffAt=0;
+    gitDiff next={0};
+    if (gitView.ready && !E.hexView && E.textBytes<=GIT_MAX_BYTES && E.numrows<=GIT_MAX_ROWS) {
+        int rows=E.numrows;
+        if (rows && !E.row[rows-1].size && E.row[rows-1].eol==EOL_NONE) rows--;
+        next.rows=rows?rows:1;
+        next.signs=xmalloc((size_t)next.rows);
+        memset(next.signs,0,(size_t)next.rows);
+        gitCompare(&next,rows);
+    }
+    gitSetDiff(next);
+}
+
+static void gitDrawSign(abuf *ab, int sign) {
+    const char *color=sign==GIT_ADD?MOCHA_GREEN:sign==GIT_CHANGE?MOCHA_BLUE:MOCHA_RED;
+    abAppend(ab,color,strlen(color));
+    if (sign==GIT_TOP_DELETE) editorMarkdownGlyph(ab,"▔","-");
+    else if (sign==GIT_DELETE) editorMarkdownGlyph(ab,"▁","-");
+    else editorMarkdownGlyph(ab,"▎",sign==GIT_ADD?"+":"~");
+}
+
 static void editorDrawGutter(abuf *ab, int fileY, int active, int width, int last, const char *accent) {
     if (!width) return;
     const char *bg=active ? MOCHA_SURFACE_BG : MOCHA_MANTLE_BG;
@@ -8007,8 +8152,14 @@ static void editorDrawGutter(abuf *ab, int fileY, int active, int width, int las
     if (fileY <= last) {
         char label[32];
         int n = snprintf(label, sizeof(label), " %*u ", width - 2, (unsigned int)fileY + 1u);
-        if (n == width) abAppend(ab, label, (size_t)labelWidth);
-        else editorDrawSpaces(ab, labelWidth);
+        int sign=fileY>=0 && fileY<gitView.diff.rows && gitView.owner==E.navigationId ? gitView.diff.signs[fileY] : 0;
+        if (sign) {
+            gitDrawSign(ab,sign);
+            editorDrawPositionLabelColor(ab,active);
+        }
+        int skip=sign!=0;
+        if (n == width) abAppend(ab, label+skip, (size_t)(labelWidth-skip));
+        else editorDrawSpaces(ab, labelWidth-skip);
     } else editorDrawSpaces(ab, labelWidth);
     if (accent) {
         abAppend(ab, accent, strlen(accent));
@@ -9969,7 +10120,45 @@ static void editorDrawTerminalCursor(abuf *ab) {
     abAppend(ab,style,sizeof(style)-1);
 }
 
+static int editorLabelWidth(const char *name, int limit);
+
+/* Return the same cell count for measurement and painting, even when a
+   wide character straddles the branch truncation boundary. */
+static int gitStatus(abuf *ab, int room) {
+    if (!gitCurrent() || !*gitView.branch) return 0;
+    const char *prefix=NERD_STATUS_ICONS?" \uE0A0 ":" git:";
+    int lead=NERD_STATUS_ICONS?NERD_STATUS_ICON_WIDTH+2:5;
+    int limit=room-lead-1;
+    if (limit<2) return 0;
+    if (limit>26) limit=26;
+    int name=editorLabelWidth(gitView.branch,limit), clipped=name>limit;
+    if (clipped) name=limit;
+    int used=lead+name+1;
+    if (ab) {
+        abAppend(ab,MOCHA_MAUVE,sizeof(MOCHA_MAUVE)-1);
+        abAppend(ab,prefix,strlen(prefix));
+        int drawn=editorDrawLabel(ab,gitView.branch,name-clipped);
+        if (clipped) editorMarkdownGlyph(ab,"…","~");
+        editorDrawSpaces(ab,name-clipped-drawn+1);
+    }
+    int counts[]={gitView.diff.added,gitView.diff.changed,gitView.diff.removed};
+    const char *colors[]={MOCHA_GREEN,MOCHA_BLUE,MOCHA_RED};
+    char fields[3][24]={{0}};
+    int total=0;
+    for (int i=0;i<3;i++)
+        if (counts[i]) total+=snprintf(fields[i],sizeof(fields[i]),"%c%d ","+~-"[i],counts[i]);
+    if (total<=room-used) {
+        if (ab) for (int i=0;i<3;i++) if (*fields[i]) {
+            abAppend(ab,colors[i],strlen(colors[i]));
+            abAppend(ab,fields[i],strlen(fields[i]));
+        }
+        used+=total;
+    }
+    return used;
+}
+
 static void editorDrawStatusBar(struct abuf *ab) {
+    gitView.statusDirty=0;
     char position[80] = "";
     int image = editorFilePreviewActive();
     if (image) snprintf(position, sizeof(position), " %d%% ", editorFileImageZoom());
@@ -10024,6 +10213,8 @@ static void editorDrawStatusBar(struct abuf *ab) {
     int used = 0;
     int showPosition = *position && (int)strlen(position) <= room - used;
     if (showPosition) used += (int)strlen(position);
+    int gitRoom=room-used;
+    used+=gitStatus(NULL,gitRoom);
     int showClock = clockWidth <= room - used;
     if (showClock) used += clockWidth;
     int showEncoding = E.filename && (int)strlen(encoding) <= room - used;
@@ -10042,6 +10233,7 @@ static void editorDrawStatusBar(struct abuf *ab) {
     abAppend(ab, modeStyle, strlen(modeStyle));
     editorDrawLabel(ab, modeLabel, G.screencols);
     abAppend(ab, MOCHA_SURFACE_BG MOCHA_TEXT, sizeof(MOCHA_SURFACE_BG MOCHA_TEXT) - 1);
+    gitStatus(ab,gitRoom);
     editorDrawSpaces(ab, room - used);
     if (showPosition || showEncoding || showSize || showNew) {
         abAppend(ab, MOCHA_FILE_INFO_BG MOCHA_LAVENDER, sizeof(MOCHA_FILE_INFO_BG MOCHA_LAVENDER) - 1);
@@ -11142,7 +11334,7 @@ static void editorRefreshHex(abuf *ab) {
     static size_t oldPage;
     int whichChanged = whichKey != oldWhichKey || (whichKey && oldPage!=E.keys.page);
     int visible = time(NULL) - E.statusmsg_time < 5;
-    if (!screenChanged && !E.hexChanged && !(preview && E.fileImageInfoDirty) && !whichChanged && !editorTabNeedsDraw() && !imageDrawPending &&
+    if (!screenChanged && !gitView.statusDirty && !E.hexChanged && !(preview && E.fileImageInfoDirty) && !whichChanged && !editorTabNeedsDraw() && !imageDrawPending &&
         !(terminal.paneRows && terminal.dirty) && resourceRevision == G.resourceRevision &&
         visible == messageVisible && direction == G.powerDirection && !strcmp(clock, G.clockText) &&
         !strcmp(battery, G.batteryText) && !strcmp(power, G.powerText)) return;
@@ -11378,7 +11570,7 @@ static void editorRefreshHtml(abuf *ab) {
     int messageChanged=screenChanged || modeChanged || helpChanged || strcmp(oldMessage,message);
     const char *encoding=editorEncodingName();
     size_t lineCount=page ? page->count : 0;
-    int statusChanged=screenChanged || modeChanged || oldTop!=E.htmlPreviewTop || oldLineCount!=lineCount ||
+    int statusChanged=screenChanged || gitView.statusDirty || modeChanged || oldTop!=E.htmlPreviewTop || oldLineCount!=lineCount ||
         oldSize!=E.textBytes || oldNew!=E.newfile || strcmp(oldEncoding,encoding) ||
         oldResource!=G.resourceRevision || strcmp(oldClock,G.clockText) || strcmp(oldBattery,G.batteryText) ||
         strcmp(oldPower,G.powerText) || oldPowerDirection!=G.powerDirection;
@@ -11778,7 +11970,8 @@ static void editorRefreshEditor(void) {
         editorScroll();
     }
     editorGuideUpdate(textChanged || screenChanged, editorNowMs());
-    int guideChanged = oldGuide.reveal != E.guide.reveal || oldGuide.first != E.guide.first || oldGuide.end != E.guide.end || oldGuide.column != E.guide.column || oldGuide.phase != E.guide.phase;
+    int scopeChanged = oldGuide.first != E.guide.first || oldGuide.end != E.guide.end || oldGuide.column != E.guide.column;
+    int guideChanged = scopeChanged || oldGuide.elapsed != E.guide.elapsed;
     if (textChanged && E.mode != MODE_SEARCH) {
         /* The search itself persists. Only its old current match loses the
            special background, even if the edit happened on another row. */
@@ -11811,7 +12004,7 @@ static void editorRefreshEditor(void) {
     visualRange visual = editorVisualRange();
     int visualChanged = editorVisualChanged(oldVisual, visual);
     int modeChanged = oldMode != (int)E.mode;
-    int statusChanged = screenChanged || oldResourceRevision != G.resourceRevision || previousBytes != E.textBytes || modeChanged || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
+    int statusChanged = screenChanged || gitView.statusDirty || oldResourceRevision != G.resourceRevision || previousBytes != E.textBytes || modeChanged || oldDirty != E.dirty || oldNew != E.newfile || oldSyntax != syntax ||
         strcmp(oldClock, G.clockText) != 0 || strcmp(oldBattery, G.batteryText) != 0 || strcmp(oldPower, G.powerText) != 0 || oldPowerDirection != G.powerDirection || strcmp(oldEncoding, encoding) != 0;
     const char *message = E.mode == MODE_SEARCH ? E.search : E.mode == MODE_COMMAND ? E.command : (time(NULL) - E.statusmsg_time < 5 ? E.statusmsg : "");
     int messageChanged = screenChanged || modeChanged || whichChanged || strcmp(oldMessage, message) != 0;
@@ -11837,10 +12030,17 @@ static void editorRefreshEditor(void) {
         if (localText || horizontalChanged || oldCy != E.cy || cellChanged || guideChanged || visualChanged || (modeChanged && E.syntaxLanguage == SYNTAX_MARKDOWN)) {
             int first = delta < 0 ? -delta : 0;
             int end = delta > 0 ? G.screenrows - delta : G.screenrows;
+            int fadeOnly = guideChanged && !scopeChanged && !delta && !layout && !whichKey && !whichChanged &&
+                !cursorChanged && !textChanged && !localText && !visual.active && !visualChanged && !E.searchLen && !modeChanged;
             for (int y = first; y < end; y++) {
                 int fileY = layout&&y<mdDrawnCount?mdDrawnLines[y].y:editorFoldScreenFile(E.rowoff,y);
-                if ((horizontalChanged && y<mdDrawnCount && !mdDrawnLines[y].wrapped) ||
-                    (cellChanged && fileY==E.cy) || (localText && fileY >= E.paintDirtyFrom && fileY < E.paintDirtyTo) || ((oldCy != E.cy || (modeChanged && E.syntaxLanguage == SYNTAX_MARKDOWN)) && (fileY == oldCy || fileY == E.cy)) || editorGuideRowChanged(&oldGuide, &E.guide, fileY) || (visualChanged && editorVisualRowChanged(oldVisual, visual, fileY))) editorDrawRows(&ab, y, y + 1);
+                int changed = editorGuideRowChanged(&oldGuide, &E.guide, fileY);
+                if (fadeOnly) {
+                    if (changed) editorDrawGuideCell(&ab, y, fileY, gutter);
+                } else if ((horizontalChanged && y<mdDrawnCount && !mdDrawnLines[y].wrapped) ||
+                    (cellChanged && fileY==E.cy) || (localText && fileY >= E.paintDirtyFrom && fileY < E.paintDirtyTo) ||
+                    ((oldCy != E.cy || (modeChanged && E.syntaxLanguage == SYNTAX_MARKDOWN)) && (fileY == oldCy || fileY == E.cy)) ||
+                    changed || (visualChanged && editorVisualRowChanged(oldVisual, visual, fileY))) editorDrawRows(&ab, y, y + 1);
             }
         }
     }
@@ -16170,7 +16370,225 @@ static void editorCheckExternalFiles(void) {
     activeBuffer = current;
 }
 
+/* Git only reads repository metadata and the committed blob. Drain stdout
+   through the editor poll loop, including during rapid buffer switches. */
+static void gitStopJob(void) {
+    if (gitView.fd>=0) close(gitView.fd);
+    if (gitView.pid>0) {
+        kill(gitView.pid,SIGKILL);
+        while (waitpid(gitView.pid,NULL,0)<0 && errno==EINTR) {}
+    }
+    gitView.pid=0;
+    gitView.fd=-1;
+    gitView.task=GIT_IDLE;
+    free(gitView.output.b);
+    gitView.output=(abuf){0};
+}
+
+static void gitReset(void) {
+    gitStopJob();
+    free(gitView.base.b);
+    free(gitView.lines);
+    free(gitView.diff.signs);
+    memset(&gitView,0,sizeof(gitView));
+    gitView.fd=-1;
+}
+
+static int gitStart(enum gitTask task) {
+    char object[PATH_MAX+8];
+    snprintf(object,sizeof(object),"HEAD:./%s",strrchr(gitView.path,'/')+1);
+    char *commands[][5]={
+        [GIT_DISCOVER]={"rev-parse","--is-inside-work-tree","--absolute-git-dir","--git-common-dir"},
+        [GIT_BLOB]={"cat-file","blob",object},
+        [GIT_IGNORE]={"check-ignore","-q","--",object+strlen("HEAD:")}
+    };
+    char *args[]={"git","--no-pager","-c","core.fsmonitor=false","-C",gitView.directory,
+        commands[task][0],commands[task][1],commands[task][2],commands[task][3],NULL};
+    int fd[2];
+    if (pipe(fd)<0) return 0;
+    int err=fcntl(fd[0],F_SETFL,O_NONBLOCK)<0 || fcntl(fd[0],F_SETFD,FD_CLOEXEC)<0;
+    posix_spawn_file_actions_t actions;
+    if (!err && !(err=posix_spawn_file_actions_init(&actions))) {
+        err=posix_spawn_file_actions_adddup2(&actions,fd[1],STDOUT_FILENO);
+        if (!err) err=posix_spawn_file_actions_addclose(&actions,fd[1]);
+        if (!err) err=posix_spawn_file_actions_addopen(&actions,STDIN_FILENO,"/dev/null",O_RDONLY,0);
+        if (!err) err=posix_spawn_file_actions_addopen(&actions,STDERR_FILENO,"/dev/null",O_WRONLY,0);
+        pid_t pid;
+        /* A partial checkout must not prompt for credentials or fetch
+           missing objects just because a buffer became visible. */
+        size_t count=0;
+        while (environ[count]) count++;
+        char **env=xmalloc((count+3)*sizeof(*env));
+        size_t used=0;
+        for (size_t i=0;i<count;i++)
+            if (strncmp(environ[i],"GIT_NO_LAZY_FETCH=",18) && strncmp(environ[i],"GIT_TERMINAL_PROMPT=",20))
+                env[used++]=environ[i];
+        env[used++]="GIT_NO_LAZY_FETCH=1";
+        env[used++]="GIT_TERMINAL_PROMPT=0";
+        env[used]=NULL;
+        if (!err) err=posix_spawnp(&pid,"git",&actions,NULL,args,env);
+        free(env);
+        posix_spawn_file_actions_destroy(&actions);
+        if (!err) gitView.pid=pid;
+    }
+    close(fd[1]);
+    if (err) { close(fd[0]); return 0; }
+    gitView.fd=fd[0];
+    gitView.task=task;
+    gitView.deadline=editorNowMs()+2500;
+    return 1;
+}
+
+static int gitPath(char *out, const char *dir, const char *name) {
+    int n=snprintf(out,PATH_MAX,"%s/%s",dir,name);
+    return n>0 && n<PATH_MAX;
+}
+
+/* Both loose and packed branch refs may change without touching the file.
+   A linked worktree owns HEAD but shares refs with the main checkout. */
+static int gitRefsChanged(void) {
+    const char *paths[]={gitView.head,gitView.ref,gitView.packed};
+    int changed=0;
+    for (int i=0;i<3;i++) {
+        struct stat now={0};
+        if (*paths[i] && stat(paths[i],&now)<0) memset(&now,0,sizeof(now));
+        if (!editorSameFile(&now,&gitView.stamps[i])) changed=1;
+        gitView.stamps[i]=now;
+    }
+    return changed;
+}
+
+static int gitReadBranch(char *metadata) {
+    if (strncmp(metadata,"true\n",5)) return 0;
+    char *dir=metadata+5, *common=strchr(dir,'\n');
+    if (!common) return 0;
+    *common++='\0';
+    char *end=strchr(common,'\n');
+    if (!end || end[1]) return 0;
+    *end='\0';
+    if (!gitPath(gitView.head,dir,"HEAD")) return 0;
+    if (*common=='/') snprintf(gitView.common,sizeof(gitView.common),"%s",common);
+    else if (!gitPath(gitView.common,gitView.directory,common)) return 0;
+    if (!gitPath(gitView.packed,gitView.common,"packed-refs")) return 0;
+    int fd=open(gitView.head,O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    if (fd<0) return 0;
+    char head[PATH_MAX];
+    ssize_t n=read(fd,head,sizeof(head)-1);
+    close(fd);
+    if (n<=0 || n==(ssize_t)sizeof(head)-1) return 0;
+    head[n]='\0';
+    head[strcspn(head,"\r\n")]='\0';
+    if (!strncmp(head,"ref: refs/heads/",16)) {
+        if (!gitPath(gitView.ref,gitView.common,head+5)) return 0;
+        snprintf(gitView.branch,sizeof(gitView.branch),"%s",head+16);
+    } else if (strspn(head,"0123456789abcdefABCDEF")>=40) {
+        snprintf(gitView.branch,sizeof(gitView.branch),"@%.8s",head);
+    } else return 0;
+    gitRefsChanged();
+    return 1;
+}
+
+static int gitIndexBlob(void) {
+    const char *data=gitView.base.b;
+    int length=(int)gitView.base.len;
+    if (length && memchr(data,0,(size_t)length)) return 0;
+    int count=0;
+    for (int i=0;i<length;i++) if (data[i]=='\n' || i==length-1) count++;
+    if (count>GIT_MAX_ROWS) return 0;
+    if (count) gitView.lines=xmalloc((size_t)count*sizeof(*gitView.lines));
+    for (int i=0;i<length;) {
+        const char *lf=memchr(data+i,'\n',(size_t)(length-i));
+        int end=lf?(int)(lf-data):length;
+        int cr=lf && end>i && data[end-1]=='\r';
+        gitView.lines[gitView.count++]=(gitLine){i,end-i-cr,lf!=NULL};
+        i=end+(lf!=NULL);
+    }
+    return 1;
+}
+
+static void gitFinishJob(int exitCode) {
+    enum gitTask task=gitView.task;
+    abuf output=gitView.output;
+    gitView.output=(abuf){0};
+    gitStopJob();
+    if (task==GIT_DISCOVER) {
+        abAppend(&output,"",1);
+        if (!exitCode && gitReadBranch(output.b)) {
+            gitView.statusDirty=1;
+            if (!E.hexView && E.textBytes<=GIT_MAX_BYTES && E.numrows<=GIT_MAX_ROWS) gitStart(GIT_BLOB);
+        } else gitView.checkAt=editorNowMs()+10000;
+    } else if (task==GIT_BLOB && !exitCode) {
+        gitView.base=output;
+        output=(abuf){0};
+        gitView.ready=gitIndexBlob();
+        if (gitView.ready) gitUpdateDiff();
+    } else if (task==GIT_BLOB && exitCode==128) {
+        gitStart(GIT_IGNORE);
+    } else if (task==GIT_IGNORE && exitCode==1) {
+        gitView.ready=1;
+        gitUpdateDiff();
+    }
+    free(output.b);
+}
+
+static void gitReadJob(int64_t now) {
+    if (now>=gitView.deadline) { gitStopJob(); return; }
+    char block[16384];
+    for (int i=0;gitView.fd>=0 && i<16;i++) {
+        ssize_t n=read(gitView.fd,block,sizeof(block));
+        if (!n) { close(gitView.fd); gitView.fd=-1; break; }
+        if (n<0 && (errno==EAGAIN || errno==EINTR)) return;
+        if (n<0 || gitView.output.len+(size_t)n>GIT_MAX_BYTES) { gitStopJob(); return; }
+        abAppend(&gitView.output,block,(size_t)n);
+    }
+    if (gitView.fd>=0) return;
+    int status;
+    pid_t done=waitpid(gitView.pid,&status,WNOHANG);
+    if (done>0) {
+        gitView.pid=0;
+        gitFinishJob(WIFEXITED(status)?WEXITSTATUS(status):-1);
+    } else if (done<0 && errno!=EINTR) {
+        gitView.pid=0;
+        gitStopJob();
+    }
+}
+
+static int gitPump(int64_t now) {
+    if (!bufferCount || !E.canonicalPath || E.canonicalPath[0]!='/' || strlen(E.canonicalPath)>=PATH_MAX) {
+        if (gitView.owner) gitReset();
+        return 0;
+    }
+    int start=!gitCurrent();
+    if (!start && now>=gitView.checkAt && !gitView.pid) {
+        gitView.checkAt=now+1200;
+        start=!*gitView.branch || gitRefsChanged();
+    }
+    if (start) {
+        if (gitCurrent() && gitView.diff.rows) editorMarkDisplay(0,1);
+        gitReset();
+        gitView.owner=E.navigationId;
+        gitView.revision=E.mdRevision;
+        gitView.bytes=E.textBytes;
+        gitView.checkAt=now+1200;
+        gitView.statusDirty=1;
+        const char *slash=strrchr(E.canonicalPath,'/');
+        strcpy(gitView.path,E.canonicalPath);
+        size_t n=slash==E.canonicalPath?1:(size_t)(slash-E.canonicalPath);
+        memcpy(gitView.directory,E.canonicalPath,n);
+        if (!gitStart(GIT_DISCOVER)) gitView.checkAt=now+10000;
+    }
+    if (gitView.pid) gitReadJob(now);
+    if (gitView.revision!=E.mdRevision || gitView.bytes!=E.textBytes) {
+        gitView.revision=E.mdRevision;
+        gitView.bytes=E.textBytes;
+        if (gitView.ready) gitView.diffAt=now+100;
+    }
+    if (gitView.diffAt && now>=gitView.diffAt) gitUpdateDiff();
+    return gitView.statusDirty;
+}
+
 static void editorFreeAllBuffers(void) {
+    gitReset();
     if (editorFilesActive()) editorCloseFiles();
     filesFreeHistory();
     editorTerminalFree();
@@ -16330,6 +16748,7 @@ static void editorCloseBuffer(size_t index, int force) {
 #define FILES_MAX_HEIGHT 38
 #define FILES_MAX_ENTRIES 20000
 #define FILES_PREVIEW_BYTES (32u * 1024u)
+#define FILES_PAGE_ROWS 512
 #define FILES_PREVIEW_DELAY 80
 #define FILES_REFRESH_INTERVAL 300
 
@@ -16372,13 +16791,22 @@ typedef struct filesUndoAction {
 
 static filesUndoAction *filesHistory;
 
+/* Keep the byte offsets for backtracking, but retain painted rows only
+   around the viewport. A page ends on a line boundary when possible. */
+typedef struct filesPage {
+    struct filesPage *prev, *next;
+    off_t offset, end;
+    abuf *lines;
+    int count, capacity;
+} filesPage;
+
 typedef struct filesStamp {
     struct stat info;
     int error;
 } filesStamp;
 
 static struct {
-    int active, dirty, hidden, source, textRows, previewWidth, previewHeight, graphics, pasting;
+    int active, dirty, hidden, source, previewTop, previewWidth, previewHeight, graphics, pasting;
     int64_t previewAt, refreshAt;
     size_t selected, currentTop, parentSelected;
     char directory[PATH_MAX], displayPath[PATH_MAX], parent[PATH_MAX], message[160];
@@ -16386,13 +16814,16 @@ static struct {
     char name[NAME_MAX + 1], renameName[NAME_MAX + 1];
     struct stat renameSource;
     int nameLen, nameCursor;
-    filesList current, siblings;
+    filesList current, siblings, previewList;
     filesStamp currentStamp, parentStamp, previewEntry, previewStamp;
     int currentError, previewTracked;
     time_t created;
     int hasCreated;
     char contents[24];
-    abuf lines[FILES_MAX_HEIGHT], frame;
+    abuf frame;
+    filesPage firstPage, *topPage;
+    int expandable, binary, previewDirty;
+    char previewPath[PATH_MAX];
     markdownImage *image;
     unsigned imageId;
 } files;
@@ -16485,8 +16916,8 @@ static void filesTransferMarks(filesList *before, filesList *after) {
     }
 }
 
-/* Directory previews show at most one screen. Keep just the first rows in
-   display order, scanning the same entries as the full directory listing. */
+/* Until the first scroll, keep just the first screen of a directory
+   preview in display order, still counting all entries for the footer. */
 static int filesReadList(const char *path, filesList *result, size_t previewRows) {
     DIR *directory=opendir(path);
     if (!directory) return -1;
@@ -16623,13 +17054,29 @@ static void filesDropImage(void) {
     files.imageId=0;
 }
 
+static void filesFreePage(filesPage *page) {
+    for (int i=0;i<page->count;i++) free(page->lines[i].b);
+    free(page->lines);
+    page->lines=NULL;
+    page->count=page->capacity=0;
+}
+
 static void filesResetPreview(void) {
     filesDropImage();
     free(files.image);
     files.image=NULL;
-    files.textRows=0;
-    files.contents[0]='\0';
-    for (size_t i=0;i<FILES_MAX_HEIGHT;i++) files.lines[i].len=0;
+    filesFreeList(&files.previewList);
+    filesPage *page=&files.firstPage;
+    while (page) {
+        filesPage *next=page->next;
+        filesFreePage(page);
+        if (page!=&files.firstPage) free(page);
+        page=next;
+    }
+    files.firstPage=(filesPage){0};
+    files.topPage=&files.firstPage;
+    files.previewTop=files.expandable=files.binary=files.previewDirty=0;
+    files.previewPath[0]=files.contents[0]='\0';
 }
 
 static void filesSchedulePreview(void) {
@@ -16850,7 +17297,6 @@ static void editorCloseFiles(void) {
     filesResetPreview();
     filesFreeList(&files.current);
     filesFreeList(&files.siblings);
-    for (size_t i=0;i<FILES_MAX_HEIGHT;i++) free(files.lines[i].b);
     free(files.frame.b);
     memset(&files,0,sizeof(files));
     screenChanged=1;
@@ -16868,19 +17314,24 @@ static filesLayout filesWindow(void) {
         .preview=width-parent-current-4,.rows=height-5};
 }
 
-static abuf *filesLine(void) {
-    return files.textRows<FILES_MAX_HEIGHT?&files.lines[files.textRows++]:NULL;
-}
-
-static void filesPreviewMessage(const char *message, int width) {
-    abuf *line=filesLine();
-    if (line) {
-        abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
-        editorDrawLabel(line,message,width);
+static abuf *filesLine(filesPage *page) {
+    if (page->count==page->capacity) {
+        page->capacity=(int)editorGrowCapacity((size_t)page->capacity,(size_t)page->count+1);
+        page->lines=xrealloc(page->lines,(size_t)page->capacity*sizeof(*page->lines));
     }
+    /* Avoid abAppend's 4 KiB default allocation per short cached line. */
+    abuf *line=&page->lines[page->count++];
+    *line=(abuf){.b=xmalloc(96),.cap=96};
+    return line;
 }
 
-static int filesReadSample(const char *path, char *data, size_t *length, struct stat *statbuf) {
+static void filesPreviewMessage(filesPage *page, const char *message, int width) {
+    abuf *line=filesLine(page);
+    abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+    editorDrawLabel(line,message,width);
+}
+
+static int filesReadSample(const char *path, off_t offset, char *data, size_t *length, struct stat *statbuf) {
     int fd=open(path,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
     if (fd<0) return -1;
     int error=0;
@@ -16888,7 +17339,7 @@ static int filesReadSample(const char *path, char *data, size_t *length, struct 
     if (fstat(fd,statbuf)<0) error=errno;
     else if (!S_ISREG(statbuf->st_mode)) error=ENOTSUP;
     while (!error && used<FILES_PREVIEW_BYTES) {
-        ssize_t n=read(fd,data+used,FILES_PREVIEW_BYTES-used);
+        ssize_t n=pread(fd,data+used,FILES_PREVIEW_BYTES-used,offset+(off_t)used);
         if (n<0 && errno==EINTR) continue;
         if (n<0) error=errno;
         if (n<=0) break;
@@ -16901,28 +17352,34 @@ static int filesReadSample(const char *path, char *data, size_t *length, struct 
     return -1;
 }
 
-static void filesPreviewBytes(const unsigned char *data, size_t size, int width, int lines) {
-    filesPreviewMessage("Binary file",width);
-    int columns=(width-8)/3;
+static void filesPreviewBytes(filesPage *page, const unsigned char *data, size_t size, int width, int lines) {
+    if (!page->offset) filesPreviewMessage(page,"Binary file",width);
+    int digits=4;
+    for (uintmax_t n=(uintmax_t)page->offset+size; n>0xffff; n>>=4) digits++;
+    int address=digits+5<=width;
+    int columns=(width-(address?digits+2:0))/3;
     if (columns<1) return;
-    for (size_t at=0;at<size && files.textRows<lines;) {
-        abuf *line=filesLine();
-        if (!line) break;
+    size_t at=0;
+    while (at<size && page->count<lines) {
+        abuf *line=filesLine(page);
         char out[24];
-        int n=snprintf(out,sizeof(out),"%04zX  ",at);
-        abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
-        abAppend(line,out,(size_t)n);
+        if (address) {
+            int n=snprintf(out,sizeof(out),"%0*jX  ",digits,(uintmax_t)page->offset+at);
+            abAppend(line,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+            abAppend(line,out,(size_t)n);
+        }
         abAppend(line,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
         for (int x=0;x<columns && at<size;x++,at++) {
-            n=snprintf(out,sizeof(out),"%02X ",(unsigned)data[at]);
+            int n=snprintf(out,sizeof(out),"%02X ",(unsigned)data[at]);
             abAppend(line,out,(size_t)n);
         }
     }
+    page->end=page->offset+(off_t)at;
 }
 
 /* Render a bounded sample as a temporary buffer. The selected file is only
    added to the real tab list when it is opened. */
-static void filesPreviewText(const char *path, char *data, size_t length, int width, int lines) {
+static void filesPreviewText(filesPage *page, const char *path, char *data, size_t length, int width, int lines) {
     editorConfig preview={0}, *saved=activeBuffer;
     int scrollRows=G.screenrows, columns=G.screencols, savedGraphics=kittyGraphics, savedScreen=screenChanged;
     activeBuffer=&preview;
@@ -16946,7 +17403,7 @@ static void filesPreviewText(const char *path, char *data, size_t length, int wi
     E.mdSourceView=files.source;
     E.cy=E.numrows;
     kittyGraphics=0;
-    G.screenrows=lines;
+    G.screenrows=lines<E.numrows?lines:E.numrows;
     G.screencols=width+editorGutterWidth();
     editorUpdateSyntax();
     if (!E.syntaxTree && E.syntaxResumeAt && (E.syntaxLanguage==SYNTAX_MARKDOWN || E.syntaxLanguage==SYNTAX_HTML)) {
@@ -16956,16 +17413,16 @@ static void filesPreviewText(const char *path, char *data, size_t length, int wi
 
     if (!files.source && E.syntaxLanguage==SYNTAX_HTML && E.syntaxTree) {
         editorBuildHtmlLayout(width,lines,30);
-        for (size_t i=0;i<E.htmlPreview->count && files.textRows<lines;i++) {
+        for (size_t i=0;i<E.htmlPreview->count && page->count<lines;i++) {
             const abuf *paint=&E.htmlPreview->lines[i].paint;
-            abuf *line=filesLine();
+            abuf *line=filesLine(page);
             abAppend(line,paint->b,paint->len);
         }
-        if (!files.textRows) filesPreviewMessage("No visible content",width);
+        if (!page->count) filesPreviewMessage(page,"No visible content",width);
     } else if (E.mdWrap && E.syntaxTree) {
         mdScreenLine segment=editorWrapSegment(0,0);
-        while (segment.y<E.numrows && files.textRows<lines) {
-            abuf *line=filesLine();
+        while (segment.y<E.numrows && page->count<lines) {
+            abuf *line=filesLine(page);
             erow *row=&E.row[segment.y];
             if (segment.table) editorDrawWrappedTableRow(line,row,editorWrappedTable(segment.y),segment.left,0);
             else {
@@ -16978,9 +17435,9 @@ static void filesPreviewText(const char *path, char *data, size_t length, int wi
         }
     } else {
         mdDrawColumns=width;
-        for (int y=0;y<E.numrows && files.textRows<lines;y++) editorDrawRow(filesLine(),&E.row[y],0);
+        for (int y=0;y<E.numrows && page->count<lines;y++) editorDrawRow(filesLine(page),&E.row[y],0);
     }
-    if (!files.textRows) filesPreviewMessage("Empty file",width);
+    if (!page->count) filesPreviewMessage(page,"Empty file",width);
     mdDrawColumns=0;
     editorFreeBuffer();
     activeBuffer=saved;
@@ -17019,6 +17476,81 @@ static size_t filesPreviewTextLength(const char *data, size_t length, int trunca
     return editorTextPrefixLength(data,length,truncated);
 }
 
+/* Return false when the snapshot has changed and every page is invalid. */
+static int filesLoadPage(filesPage *page, int initial) {
+    int width=files.previewWidth, lines=files.previewHeight;
+    const char *resolved=files.previewPath;
+    page->end=page->offset;
+    if (files.current.entries[files.selected].directory) {
+        /* For directories the page offsets index the sorted listing. */
+        filesList *list=&files.previewList;
+        if (!list->entries && filesReadList(resolved,list,initial?(size_t)lines:0)<0) {
+            filesPreviewMessage(page,strerror(errno),width);
+            return 1;
+        }
+        snprintf(files.contents,sizeof(files.contents),"%zu%s",list->total,list->limited?"+" : "");
+        size_t end=(size_t)page->offset+FILES_PAGE_ROWS;
+        if (end>list->count) end=list->count;
+        for (size_t i=(size_t)page->offset;i<end;i++)
+            filesDrawEntryLabel(filesLine(page),&list->entries[i],width,0,MOCHA_TEXT);
+        if (!list->count) filesPreviewMessage(page,"Empty directory",width);
+        page->end=(off_t)end;
+        files.expandable=list->count<list->total;
+        if (initial) { filesFreeList(list); page->end=0; }
+        return 1;
+    }
+    char data[FILES_PREVIEW_BYTES];
+    size_t length;
+    struct stat st;
+    if (filesReadSample(resolved,page->offset,data,&length,&st)<0) {
+        filesPreviewMessage(page,errno==ENOTSUP?"Only regular files can be previewed":strerror(errno),width);
+        return 1;
+    }
+    if (!files.previewStamp.error && !editorSameFile(&st,&files.previewStamp.info)) return 0;
+    int png=length>=8 && !memcmp(data,"\x89PNG\r\n\x1a\n",8);
+    int jpeg=length>=3 && (unsigned char)data[0]==255 && (unsigned char)data[1]==216 && (unsigned char)data[2]==255;
+    if (initial && (png || jpeg) && !files.source) {
+        files.image=editorLoadImagePath(resolved,NULL);
+        if (!files.image) { filesPreviewMessage(page,"Image preview unavailable",width); return 1; }
+        if (!kittyGraphics) {
+            char summary[64];
+            snprintf(summary,sizeof(summary),"%s  %u x %u px",png?"PNG":"JPEG",
+                files.image->metadata.width,files.image->metadata.height);
+            filesPreviewMessage(page,summary,width);
+            filesPreviewMessage(page,"Terminal graphics unavailable",width);
+        }
+        return 1;
+    }
+    int more=st.st_size-page->offset>(off_t)length;
+    if (initial) {
+        size_t probe=filesPreviewTextLength(data,length,more);
+        size_t nonPrintable,multibyte;
+        files.binary=!bufferScanValidText(data,probe,1,&nonPrintable,&multibyte);
+    }
+    if (files.binary) {
+        filesPreviewBytes(page,(unsigned char *)data,length,width,initial?lines:FILES_PAGE_ROWS);
+        files.expandable=initial && page->end<st.st_size;
+        return 1;
+    }
+    length=filesPreviewTextLength(data,length,more);
+    if (!initial && more) {
+        size_t end=length;
+        while (end && data[end-1]!='\n') end--;
+        if (end) length=end;
+    }
+    /* Bound work for newline-heavy inputs without losing the remaining rows. */
+    if (!initial) {
+        int rows=0;
+        for (size_t i=0;i<length;i++) {
+            if (data[i]=='\n' && ++rows==FILES_PAGE_ROWS) { length=i+1; break; }
+        }
+    }
+    page->end=page->offset+(off_t)length;
+    filesPreviewText(page,resolved,data,length,width,initial?lines:HTML_PREVIEW_LINES);
+    files.expandable=initial && (page->count==lines || more);
+    return 1;
+}
+
 static void filesBuildPreview(int width, int lines) {
     filesResetPreview();
     files.previewAt=0;
@@ -17026,52 +17558,86 @@ static void filesBuildPreview(int width, int lines) {
     files.previewHeight=lines;
     files.graphics=kittyGraphics;
     if (!files.current.count) return;
-    const filesEntry *entry=&files.current.entries[files.selected];
-    char path[PATH_MAX], resolved[PATH_MAX];
+    filesPage *page=&files.firstPage;
+    char path[PATH_MAX], *resolved=files.previewPath;
     if (!filesTrackSelection(path)) {
-        filesPreviewMessage("Path is too long",width);
+        filesPreviewMessage(page,"Path is too long",width);
         return;
     }
     if (!realpath(path,resolved)) {
-        filesPreviewMessage("Unable to resolve this path",width);
+        filesPreviewMessage(page,"Unable to resolve this path",width);
         return;
     }
-    if (entry->directory) {
-        filesList list;
-        if (filesReadList(resolved,&list,(size_t)lines)<0) { filesPreviewMessage(strerror(errno),width); return; }
-        snprintf(files.contents, sizeof(files.contents), "%zu%s", list.total, list.limited ? "+" : "");
-        for (size_t i=0;i<list.count && files.textRows<lines;i++)
-            filesDrawEntryLabel(filesLine(), &list.entries[i], width, 0, MOCHA_TEXT);
-        if (!list.count) filesPreviewMessage("Empty directory",width);
-        filesFreeList(&list);
-        return;
-    }
-    char data[FILES_PREVIEW_BYTES];
-    size_t length;
-    struct stat st;
-    if (filesReadSample(resolved,data,&length,&st)<0) {
-        filesPreviewMessage(errno==ENOTSUP?"Only regular files can be previewed":strerror(errno),width);
-        return;
-    }
-    int png=length>=8 && !memcmp(data,"\x89PNG\r\n\x1a\n",8);
-    int jpeg=length>=3 && (unsigned char)data[0]==255 && (unsigned char)data[1]==216 && (unsigned char)data[2]==255;
-    if ((png || jpeg) && !files.source) {
-        files.image=editorLoadImagePath(resolved,NULL);
-        if (!files.image) { filesPreviewMessage("Image preview unavailable",width); return; }
-        if (!kittyGraphics) {
-            char summary[64];
-            snprintf(summary,sizeof(summary),"%s  %u x %u px",png?"PNG":"JPEG",
-                files.image->metadata.width,files.image->metadata.height);
-            filesPreviewMessage(summary,width);
-            filesPreviewMessage("Terminal graphics unavailable",width);
+    if (!filesLoadPage(page,1)) filesSchedulePreview();
+}
+
+/* A viewport can straddle pages. Probe for the next bottom row before
+   advancing the top, so even a short final page fills the whole panel. */
+static const abuf *filesPreviewRow(int index, int load) {
+    filesPage *page=files.topPage;
+    index+=files.previewTop;
+    while (page && page->count) {
+        if (index<page->count) return &page->lines[index];
+        index-=page->count;
+        if (!page->next) {
+            off_t end=files.previewList.entries?(off_t)files.previewList.count:files.previewStamp.info.st_size;
+            if (!load || files.expandable || page->end<=page->offset || page->end>=end) break;
+            page->next=xmalloc(sizeof(*page));
+            *page->next=(filesPage){.prev=page,.offset=page->end};
         }
-        return;
+        page=page->next;
+        if (!page->count && load && !filesLoadPage(page,0)) {
+            filesSchedulePreview();
+            return NULL;
+        }
     }
-    length=filesPreviewTextLength(data,length,length==sizeof(data) && (uintmax_t)st.st_size>length);
-    size_t nonPrintable,multibyte;
-    if (!bufferScanValidText(data,length,1,&nonPrintable,&multibyte))
-        filesPreviewBytes((const unsigned char *)data,length,width,lines);
-    else filesPreviewText(resolved,data,length,width,lines);
+    return NULL;
+}
+
+static void filesScrollPreview(filesLayout view, int delta) {
+    if (files.previewAt || files.previewWidth!=view.preview-2 || files.previewHeight!=view.rows) {
+        filesBuildPreview(view.preview-2,view.rows);
+        if (files.previewAt) return;
+        files.dirty=1;
+    }
+    if (!files.topPage || files.image || !files.current.count) return;
+    if (delta>0 && files.expandable) {
+        files.expandable=0;
+        filesFreePage(&files.firstPage);
+        if (!filesLoadPage(&files.firstPage,0)) { filesSchedulePreview(); return; }
+        files.dirty=1;
+    }
+    while (delta) {
+        filesPage *page=files.topPage;
+        if (delta>0) {
+            if (!filesPreviewRow(files.previewHeight,1)) break;
+            if (++files.previewTop==page->count) {
+                if (page->prev) filesFreePage(page->prev);
+                files.topPage=page->next;
+                files.previewTop=0;
+            }
+            delta--;
+        } else {
+            if (!files.previewTop) {
+                if (!page->prev) break;
+                page=page->prev;
+                if (!page->count && !filesLoadPage(page,0)) { filesSchedulePreview(); return; }
+                if (!page->count) return;
+                files.topPage=page;
+                files.previewTop=page->count;
+                /* Discard pages beyond the visible tail when scrolling back. */
+                int remaining=files.previewHeight;
+                while (page->next && remaining>0) {
+                    page=page->next;
+                    remaining-=page->count;
+                }
+                for (page=page->next;page && page->count;page=page->next) filesFreePage(page);
+            }
+            files.previewTop--;
+            delta++;
+        }
+        files.previewDirty=1;
+    }
 }
 
 static int filesCurrentColumn(filesLayout view) { return view.x+view.parent+2; }
@@ -17294,6 +17860,25 @@ static int filesDrawFooter(abuf *ab, filesLayout view) {
     return nameColumn + caret;
 }
 
+static void filesPaintPreview(abuf *ab, filesLayout view) {
+    int right=filesPreviewColumn(view);
+    for (int i=0;i<view.rows;i++) {
+        int row=view.y+3+i;
+        filesPaintCell(ab,row,right,view.preview,MOCHA_MANTLE_BG);
+        editorPosition(ab,row,right+1);
+        abAppend(ab,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
+        const abuf *line=filesPreviewRow(i,0);
+        if (line) abAppend(ab,line->b,line->len);
+        else if (!i && files.previewAt) {
+            abAppend(ab,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
+            editorDrawLabel(ab,"Loading preview…",view.preview-2);
+        } else if (!i && !files.current.count)
+            editorDrawLabel(ab,files.currentError ? strerror(files.currentError) : "Empty directory",view.preview-2);
+        else if (!i && files.image && files.image->failed)
+            editorDrawLabel(ab,"Image preview unavailable",view.preview-2);
+    }
+}
+
 static void editorDrawFiles(void) {
     filesLayout view=filesWindow();
     abuf *ab=&files.frame;
@@ -17322,7 +17907,17 @@ static void editorDrawFiles(void) {
         filesBuildPreview(view.preview-2,view.rows);
         files.dirty=1;
     }
-    if (!files.dirty) return;
+    if (!files.dirty && !files.previewDirty) return;
+    files.previewDirty=0;
+    ab->len=0;
+    abAppend(ab,"\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE,
+        sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE)-1);
+    if (!files.dirty) {
+        filesPaintPreview(ab,view);
+        abAppend(ab,MOCHA_EDITOR_STYLE "\x1b[?2026l",sizeof(MOCHA_EDITOR_STYLE "\x1b[?2026l")-1);
+        writeAll(ab->b,ab->len);
+        return;
+    }
     files.dirty=0;
     if (files.current.count && !files.previewTracked) {
         char path[PATH_MAX];
@@ -17331,9 +17926,6 @@ static void editorDrawFiles(void) {
     files.currentTop=filesFirst(&files.current,files.selected,view.rows,files.currentTop);
     size_t parentTop=filesFirst(&files.siblings,files.parentSelected,view.rows,0);
     int middle=filesCurrentColumn(view), right=filesPreviewColumn(view);
-    ab->len=0;
-    abAppend(ab,"\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE,
-        sizeof("\x1b[?2026h\x1b[?25l" MOCHA_EDITOR_STYLE)-1);
     filesBorder(ab,view,0);
     for (int y=view.y+1;y<view.y+view.height-1;y++) {
         filesDivider(ab,y,view.x);
@@ -17352,18 +17944,8 @@ static void editorDrawFiles(void) {
         int row=y+i+1;
         filesPaintEntry(ab,row,view.x+1,view.parent,&files.siblings,parentTop+(size_t)i,files.parentSelected,0);
         filesPaintEntry(ab,row,middle,view.current,&files.current,files.currentTop+(size_t)i,files.selected,1);
-        filesPaintCell(ab,row,right,view.preview,MOCHA_MANTLE_BG);
-        editorPosition(ab,row,right+1);
-        abAppend(ab,MOCHA_TEXT,sizeof(MOCHA_TEXT)-1);
-        if (i<files.textRows) abAppend(ab,files.lines[i].b,files.lines[i].len);
-        else if (!i && files.previewAt) {
-            abAppend(ab,MOCHA_SUBTEXT,sizeof(MOCHA_SUBTEXT)-1);
-            editorDrawLabel(ab,"Loading preview…",view.preview-2);
-        } else if (!i && !files.current.count)
-            editorDrawLabel(ab,files.currentError ? strerror(files.currentError) : "Empty directory",view.preview-2);
-        else if (!i && files.image && files.image->failed)
-            editorDrawLabel(ab,"Image preview unavailable",view.preview-2);
     }
+    filesPaintPreview(ab,view);
     for (int i=0;i<=view.rows;i++) {
         filesDivider(ab,y+i,middle-1);
         filesDivider(ab,y+i,right-1);
@@ -17790,8 +18372,10 @@ static void editorFilesKey(int key) {
             break;
         }
         case MOUSE_UP: case MOUSE_DOWN: case MOUSE_CLICK:
-            if (view.width && G.mousey>=view.y+3 && G.mousey<view.y+3+view.rows &&
-                G.mousex>=filesCurrentColumn(view) && G.mousex<filesPreviewColumn(view)-1) {
+            if (!view.width || G.mousey<view.y+3 || G.mousey>=view.y+3+view.rows) break;
+            if (G.mousex>=filesPreviewColumn(view) && G.mousex<filesPreviewColumn(view)+view.preview) {
+                if (key!=MOUSE_CLICK) filesScrollPreview(view,key==MOUSE_UP?-MOUSE_SCROLL_LINES:MOUSE_SCROLL_LINES);
+            } else if (G.mousex>=filesCurrentColumn(view) && G.mousex<filesPreviewColumn(view)-1) {
                 if (key==MOUSE_CLICK) filesSelect(files.currentTop+(size_t)(G.mousey-view.y-3));
                 else filesMove(key==MOUSE_UP?-1:1);
             }
@@ -17835,6 +18419,12 @@ static int64_t editorSyntaxWake(void) {
     return E.bracketScan.resumeAt;
 }
 static int64_t editorTaskWake(int64_t now,int64_t wake){
+    if (gitView.owner) {
+        int64_t due=gitView.pid?gitView.deadline:gitView.checkAt;
+        if (gitView.pid && gitView.fd<0 && due>now+20) due=now+20;
+        if (gitView.diffAt && gitView.diffAt<due) due=gitView.diffAt;
+        if (due<wake) wake=due;
+    }
     if (E.keys.phase == KEY_PREFIX_WAIT && E.keys.hintAt < wake) wake = E.keys.hintAt;
     int64_t syntaxWake = editorSyntaxWake();
     if (syntaxWake && syntaxWake < wake) wake = syntaxWake;
@@ -17847,11 +18437,12 @@ static int editorPumpSearchTasks(void){
 static int editorPumpTasks(void){
     int changed=editorPumpSearchTasks();int64_t now=editorNowMs();
     if(editorWhichKeyTick(now))changed=1;
+    if(gitPump(now))changed=1;
     return changed;
 }
 
 static int editorGuideAnimating(void) {
-    return !editorFilesActive() && !E.hexView && E.guide.running && G.screenrows>0 && G.screencols>0;
+    return !editorFilesActive() && !E.hexView && E.guide.elapsed < E.guide.duration && G.screenrows>0 && G.screencols>0;
 }
 
 int main(int argc, char *argv[]) {
@@ -17888,6 +18479,7 @@ int main(int argc, char *argv[]) {
     if (bufferCount) editorActivateBuffer(0);
     if (*startupError) editorSetStatusMessage("%s", startupError);
 
+    gitPump(editorNowMs());
     editorRefreshScreen();
     int64_t nextFrame = editorNowMs() + FRAME_INTERVAL_MS;
     int pendingFrame = 0;
@@ -17909,7 +18501,7 @@ int main(int argc, char *argv[]) {
         if (terminal.inputSent<terminal.input.len) terminalEvents|=POLLOUT;
         struct pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {signalPipe[0], POLLIN, 0},
                               {fileWatchFd, POLLIN, 0}, {clipJob.fd, POLLOUT, 0},
-                              {terminal.fd,terminalEvents,0}};
+                              {terminal.fd,terminalEvents,0}, {gitView.fd,POLLIN,0}};
         int ready = poll(fds, sizeof(fds)/sizeof(*fds), timeout);
         if (stopSignal) break;
         if (ready < 0 && errno != EINTR) die("等待终端输入失败");
@@ -17982,7 +18574,7 @@ int main(int argc, char *argv[]) {
             (handledInput && drainedInput && !pasteActive && !terminal.pasting) ||
             ((pendingFrame || animation) && now >= nextFrame)) {
             editorRefreshScreen();
-            int interval = animation ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
+            int interval = editorGuideAnimating() ? GUIDE_FRAME_INTERVAL_MS : FRAME_INTERVAL_MS;
             int64_t done = editorNowMs();
             nextFrame = now + interval;
             if (nextFrame <= done) nextFrame += ((done - nextFrame) / interval + 1) * interval;

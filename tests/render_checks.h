@@ -61,6 +61,55 @@ static void testMakeHighlights(void) {
     editorFreeBuffer();
 }
 
+static void testGuideAnimation(void) {
+    if (!INDENT_GUIDES) return;
+    initEditor();
+    G.screenrows = 24;
+    G.screencols = 100;
+    E.filename = strdup("guide.c");
+    assert(E.filename && editorInitTreeSitter());
+    const char *lines[] = {"void f(int x) {", "    if (x) {", "        x++;", "    }", "}"};
+    for (size_t i = 0; i < sizeof(lines) / sizeof(*lines); i++)
+        editorInsertRow(E.numrows, lines[i], strlen(lines[i]));
+    editorUpdateSyntax();
+    E.cy = 2;
+    E.cx = 8;
+    editorGuideUpdate(1, 1000);
+    assert(E.guide.first == 2 && E.guide.end == 3 && E.guide.column == 4);
+    assert(!editorGuideOnRow(&E.guide, 1) && !editorGuideOnRow(&E.guide, 3));
+    int opacity = editorGuideOpacity(&E.guide, 2), changes = 0;
+    assert(opacity > 0);
+    if (!INDENT_ANIMATION_MS) assert(opacity == 100);
+    int duration = E.guide.duration;
+    assert(duration <= INDENT_ANIMATION_MS && duration <= GUIDE_FADE_MS);
+    for (int t = GUIDE_FRAME_INTERVAL_MS; t < duration; t += GUIDE_FRAME_INTERVAL_MS) {
+        editorGuideUpdate(0, 1000 + t);
+        int next = editorGuideOpacity(&E.guide, 2);
+        assert(next >= opacity && next < 100);
+        changes += next > opacity;
+        opacity = next;
+    }
+    if (INDENT_ANIMATION_MS >= GUIDE_FADE_MS) assert(changes >= 6);
+    editorGuideUpdate(0, 1000 + duration);
+    assert(editorGuideOpacity(&E.guide, 2) == 100);
+
+    E.cy = 1;
+    E.cx = 4;
+    editorGuideUpdate(0, 2000);
+    assert(E.guide.first == 1 && E.guide.end == 4 && E.guide.column == 0);
+    if (INDENT_ANIMATION_MS > GUIDE_FADE_MS) {
+        assert(E.guide.duration > duration);
+        assert(editorGuideOnRow(&E.guide, 1) && !editorGuideOnRow(&E.guide, 3));
+    }
+    editorGuideUpdate(0, 2000 + E.guide.duration);
+    assert(editorGuideOpacity(&E.guide, 3) == 100);
+    editorInsertRow(3, "", 0);
+    editorUpdateSyntax();
+    editorGuideUpdate(1, 3000);
+    assert(E.guide.end == 5 && editorGuideOpacity(&E.guide, 4) == 100);
+    editorFreeBuffer();
+}
+
 static void testMarkdownInlineRendering(void) {
     initEditor();
     G.screenrows = 24;
@@ -261,8 +310,56 @@ static void testSearchRepaint(void) {
     assert(rmdir(directory) == 0);
 }
 
+static void testGitSigns(void) {
+    initEditor();
+    E.filename=strdup("notes.txt");
+    E.canonicalPath=strdup("/tmp/notes.txt");
+    assert(E.filename && E.canonicalPath);
+    strcpy(gitView.path,E.canonicalPath);
+    strcpy(gitView.branch,"feature/中文");
+    gitView.owner=E.navigationId;
+    const char base[]="zero\r\none\r\ntwo\r\nthree\r\nfour\r\nfive\r\nsix\r\n";
+    abAppend(&gitView.base,base,sizeof(base)-1);
+    assert(gitIndexBlob());
+    gitView.ready=1;
+    const char *lines[]={"ZERO","one","two","extra","three","five","six"};
+    for (int i=0;i<7;i++) editorInsertRowWithMetrics(i,lines[i],strlen(lines[i]),EOL_LF,NULL);
+    gitUpdateDiff();
+    gitDiff *diff=&gitView.diff;
+    assert(diff->added==1 && diff->changed==1 && diff->removed==1);
+    assert(diff->signs[0]==GIT_CHANGE && diff->signs[3]==GIT_ADD && diff->signs[4]==GIT_DELETE);
+    abuf status={0};
+    for (int width=0;width<=80;width++) {
+        status.len=0;
+        int measured=gitStatus(NULL,width);
+        assert(measured<=width && gitStatus(&status,width)==measured);
+    }
+    abAppend(&status,"",1);
+    assert(strstr(status.b,"feature/中文") && strstr(status.b,"+1 ") && strstr(status.b,"~1 ") && strstr(status.b,"-1 "));
+    free(status.b);
+
+    editorDelRow(3);
+    editorInsertRowWithMetrics(4,"four",4,EOL_LF,NULL);
+    editorDelRow(0);
+    gitUpdateDiff();
+    assert(!diff->added && !diff->changed && diff->removed==1 && diff->signs[0]==GIT_TOP_DELETE);
+    editorInsertRowWithMetrics(0,"zero",4,EOL_LF,NULL);
+    gitUpdateDiff();
+    assert(!diff->added && !diff->changed && !diff->removed);
+    editorSetRowEol(&E.row[6],EOL_NONE);
+    gitUpdateDiff();
+    assert(diff->changed==1 && diff->signs[6]==GIT_CHANGE);
+    while (E.numrows) editorDelRow(E.numrows-1);
+    gitUpdateDiff();
+    assert(diff->removed==7 && diff->signs[0]==GIT_TOP_DELETE);
+    gitReset();
+    editorFreeBuffer();
+}
+
 static void testRenderChecks(void) {
+    testGitSigns();
     testMakeHighlights();
+    testGuideAnimation();
     testMarkdownInlineRendering();
     testMarkdownTableRendering();
     testMarkdownImageEdit();
